@@ -14,7 +14,7 @@ private abstract Float32Expand({ pos : Int, array : hxd.impl.TypedArray.Float32A
 
 	inline function get_length() return this.pos;
 	inline function set_length(v:Int) {
-		if( v > this.array.length ) {
+		if( length != v ) {
 			var newArray = new Float32Array(v);
 			newArray.set(this.array);
 			this.array = newArray;
@@ -90,7 +90,7 @@ abstract FloatBuffer(InnerData) {
 		#if js
 		this.length = v;
 		#else
-		if( this.length > v ) this.resize(v) else grow(v);
+		if( this.length > v ) this.splice(v, this.length - v) else grow(v);
 		#end
 	}
 

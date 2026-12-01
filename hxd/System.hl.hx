@@ -67,12 +67,6 @@ class System {
 	}
 
 	static function mainLoop() {
-		var engine = h3d.Engine.getCurrent();
-		if( engine != null && engine.ready ) {
-			engine.driver.upscaling.lowLatencySleep();
-			engine.driver.upscaling.latencyMarker(SimulationStart);
-		}
-
 		// process events
 		#if usesys
 		haxe.System.emitEvents(@:privateAccess hxd.Window.dispatchEvent);
@@ -100,7 +94,14 @@ class System {
 		}
 	}
 
-	public static dynamic function createWindow() {
+	public static function start( init : Void -> Void ) : Void {
+		#if usesys
+
+		if( !haxe.System.init() ) return;
+		@:privateAccess Window.inst = new Window("", haxe.System.width, haxe.System.height);
+		init();
+
+		#else
 		var width = 800;
 		var height = 600;
 		var size = haxe.macro.Compiler.getDefine("windowSize");
@@ -113,26 +114,21 @@ class System {
 			width = Std.parseInt(p[0]);
 			height = Std.parseInt(p[1]);
 		}
-		return new Window(title, width, height, { fixed: fixed });
-	}
-
-	public static function start( init : Void -> Void ) : Void {
-		#if usesys
-		if( !haxe.System.init() ) return;
-		@:privateAccess Window.inst = new Window("", haxe.System.width, haxe.System.height);
-		init();
-
-		#else
 		timeoutTick();
 		#if hlsdl
-		sdl.Sdl.init();
-		@:privateAccess Window.initChars();
+			sdl.Sdl.init();
+			@:privateAccess Window.initChars();
+			@:privateAccess Window.inst = new Window(title, width, height, fixed);
+			init();
+		#elseif hldx
+			@:privateAccess Window.inst = new Window(title, width, height, fixed);
+			init();
+		#else
+			@:privateAccess Window.inst = new Window(title, width, height);
+			init();
+		#end
 		#end
 
-		@:privateAccess Window.inst = createWindow();
-
-		init();
-		#end
 		timeoutTick();
 		haxe.Timer.delay(runMainLoop, 0);
 	}
@@ -160,7 +156,7 @@ class System {
 				hl.Api.setErrorHandler(reportError); // set exception trap
 			#end
 				#if ( haxe_ver >= 5 )
-				haxe.EventLoop.getThreadLoop(mainThread).loopOnce();
+				mainThread.events.loopOnce();
 				#elseif ( target.threaded && (haxe_ver >= 4.2) )
 				// Due to how 4.2+ timers work, instead of MainLoop, thread events have to be updated.
 				// Unsafe events rely on internal implementation of EventLoop, but utilize the recycling feature
@@ -184,9 +180,6 @@ class System {
 			if( check_reload() ) onReload();
 			#end
 		}
-		var engine = h3d.Engine.getCurrent();
-		if( engine != null )
-			engine.driver.upscaling.dispose();
 		Sys.exit(0);
 	}
 
@@ -204,7 +197,7 @@ class System {
 	public dynamic static function reportError( e : Dynamic ) {
 		#if (haxe_ver >= 4.1)
 		var exc = Std.downcast(e, haxe.Exception);
-		var stack = haxe.CallStack.toString(exc != null ? exc.stack : haxe.CallStack.exceptionStack(true));
+		var stack = haxe.CallStack.toString(exc != null ? exc.stack : haxe.CallStack.exceptionStack());
 		#else
 		var stack = haxe.CallStack.toString(haxe.CallStack.exceptionStack());
 		#end
@@ -251,7 +244,7 @@ class System {
 
 		var but = new hl.UI.Button(f, "Exit");
 		but.onClick = function() {
-			Sys.exit(1);
+			Sys.exit(0);
 		};
 
 		while( hl.UI.loop(true) != Quit )
@@ -281,20 +274,6 @@ class System {
 			cur = Cursor.createSystem(SizeALL);
 		case TextInput:
 			cur = Cursor.createSystem(IBeam);
-		#if (hlsdl || hldx >= version("1.16.0"))
-		case ResizeNS:
-			cur = Cursor.createSystem(SizeNS);
-		case ResizeWE:
-			cur = Cursor.createSystem(SizeWE);
-		case ResizeNWSE:
-			cur = Cursor.createSystem(SizeNWSE);
-		case ResizeNESW:
-			cur = Cursor.createSystem(SizeNESW);
-		#else
-		// fallback for old hldx versions that don't have all the CursorKind values for SizeXX
-		case ResizeNS, ResizeWE, ResizeNWSE, ResizeNESW:
-			cur = Cursor.createSystem(SizeALL);
-		#end
 		case Callback(_), Hide:
 			throw "assert";
 		case Custom(c):
@@ -371,8 +350,6 @@ class System {
 	public static function getDeviceName() : String {
 		#if usesys
 		return haxe.System.name;
-		#elseif hlvk
-		return "PC/" + vk.Vk.getDeviceName();
 		#elseif hlsdl
 		return "PC/" + sdl.Sdl.getDevices()[0];
 		#elseif (hldx && dx12)

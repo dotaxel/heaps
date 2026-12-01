@@ -25,7 +25,7 @@ class Light extends Object {
 		ctx.emitLight(this);
 	}
 
-	public function getShadowDirection( ?v: h3d.Vector ) : h3d.Vector {
+	function getShadowDirection() : h3d.Vector {
 		return null;
 	}
 

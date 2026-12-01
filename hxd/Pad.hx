@@ -22,7 +22,7 @@ private class GameController {
 	public function update() {}
 	public function rumble( strength : Float, time : Float ) {}
 	public static function init() {}
-	public static function detect( onDetect : GameController -> Bool -> Void ) {}
+	public static function detect(_) {}
 }
 #end
 #end
@@ -324,22 +324,16 @@ class Pad {
 		#if hlsdl
 		if( !initDone ) {
 			initDone = true;
-			#if (hlsdl >= version("1.16.0"))
-			var sticks = sdl.Sdl.getJoysticks();
-			for( stick in sticks )
-				initPad( stick );
-			#else
 			var c = @:privateAccess GameController.gctrlCount();
 			for( idx in 0...c )
 				initPad( idx );
-			#end
-			haxe.MainLoop.add(syncPads, -1);
+			haxe.MainLoop.add(syncPads);
 		}
 		#elseif (hldx || usesys)
 		if( !initDone ){
 			initDone = true;
 			GameController.init();
-			haxe.MainLoop.add(syncPads, -1);
+			haxe.MainLoop.add(syncPads);
 		}
 		#elseif js
 		if( !initDone ) {
@@ -360,7 +354,7 @@ class Pad {
 				pad.onDisconnect();
 			});
 			#if !manual_sync_pad
-			haxe.MainLoop.add(syncPads, -1);
+			haxe.MainLoop.add(syncPads);
 			#end
 		}
 		#end
@@ -373,12 +367,10 @@ class Pad {
 	}
 
 	function _detectAnalogButton(index: Int, v: Float) {
-		v = Math.abs(v);
-		var absValue = Math.abs(values[index]);
-		if(v > ANALOG_BUTTON_THRESHOLDS.press && v > absValue) {
+		if(v > ANALOG_BUTTON_THRESHOLDS.press && v > values[index]) {
 			buttons[ index ] = true;
 		}
-		if(v < ANALOG_BUTTON_THRESHOLDS.release && v < absValue) {
+		if(v < ANALOG_BUTTON_THRESHOLDS.release && v < values[index]) {
 			buttons[ index ] = false;
 		}
 	}

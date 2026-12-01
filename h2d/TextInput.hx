@@ -52,17 +52,11 @@ class TextInput extends Text {
 	public var backgroundColor(get, set) : Null<Int>;
 
 	/**
-		If set, insert these characters when pressing Tab
-	**/
-	public var insertTabs : Null<String>;
-
-	/**
 		When disabled, showSoftwareKeyboard will not be called.
 	**/
 	public var useSoftwareKeyboard : Bool = true;
 	public static dynamic function showSoftwareKeyboard(target:TextInput) {}
 	public static dynamic function hideSoftwareKeyboard(target:TextInput) {}
-	public dynamic function onSoftwareKeyboardEnd(isSubmit: Bool) {}
 
 	var interactive : h2d.Interactive;
 	var cursorText : String;
@@ -72,13 +66,14 @@ class TextInput extends Text {
 	var cursorBlink = 0.;
 	var constraintHeight = -1.;
 	var scrollX = 0.;
+	var selectionPos : Float;
+	var selectionSize : Float;
 	var undo : Array<TextHistoryElement> = [];
 	var redo : Array<TextHistoryElement> = [];
 	var lastChange = 0.;
 	var lastClick = 0.;
 	var maxHistorySize = 100;
 	var splitLines : Array<String>;
-	var splitTextSize : Int;
 
 	/**
 		Create a new TextInput instance.
@@ -87,14 +82,10 @@ class TextInput extends Text {
 	**/
 	public function new(font, ?parent) {
 		super(font, parent);
-		trimTrailingSpaces = false;
-		wordBreak = true;
 		interactive = new h2d.Interactive(0, 0);
 		interactive.cursor = TextInput;
 		interactive.onPush = function(e:hxd.Event) {
 			onPush(e);
-			if (!canEdit)
-				return;
 			if( !e.cancel && e.button == 0 ) {
 				if( !interactive.hasFocus() ) {
 					e.kind = EFocus;
@@ -105,11 +96,9 @@ class TextInput extends Text {
 				}
 				cursorBlink = 0;
 				var startIndex = textPos(e.relX, e.relY);
-				if( cursorIndex != startIndex || selectionRange != null ) {
-					cursorIndex = startIndex;
-					selectionRange = null;
-					onCursorChange();
-				}
+				cursorIndex = startIndex;
+				selectionRange = null;
+
 				var pt = new h2d.col.Point();
 				var scene = getScene();
 				if( scene == null ) return; // was removed
@@ -124,8 +113,8 @@ class TextInput extends Text {
 						selectionRange = { start : index, length : startIndex - index };
 					else
 						selectionRange = { start : startIndex, length : index - startIndex };
+					selectionSize = 0;
 					cursorIndex = index;
-					onCursorChange();
 					if( e.kind == ERelease || getScene() != scene )
 						scene.stopCapture();
 				});
@@ -145,19 +134,21 @@ class TextInput extends Text {
 				showSoftwareKeyboard(this);
 		}
 		interactive.onFocusLost = function(e) {
+			cursorIndex = -1;
+			selectionRange = null;
+			hideSoftwareKeyboard(this);
 			onFocusLost(e);
-			if( !e.cancel ) onBlur();
 		};
 
 		interactive.onClick = function(e) {
 			onClick(e);
 			if( e.cancel ) return;
 			var t = haxe.Timer.stamp();
-			// double click to select current word
-			if( t - lastClick < 0.3 && getTextLength() != 0 ) {
-				var start = getWordStart();
-				selectionRange = { start : getWordStart(), length : getWordEnd() - start };
-				cursorIndex = selectionRange.start + selectionRange.length;
+			// double click to select all
+			if( t - lastClick < 0.3 && text.length != 0 ) {
+				selectionRange = { start : 0, length : text.length };
+				selectionSize = 0;
+				cursorIndex = text.length;
 			}
 			lastClick = t;
 		};
@@ -204,53 +195,42 @@ class TextInput extends Text {
 			moveCursorVertically(getVisibleLines());
 		case K.LEFT if (K.isDown(K.CTRL)):
 			cursorIndex = getWordStart();
-			onCursorChange();
 		case K.LEFT:
-			if( cursorIndex > 0 ) {
+			if( cursorIndex > 0 )
 				cursorIndex--;
-				onCursorChange();
-			}
 		case K.RIGHT if (K.isDown(K.CTRL)):
 			cursorIndex = getWordEnd();
-			onCursorChange();
 		case K.RIGHT:
-			if( cursorIndex < getTextLength() ) {
+			if( cursorIndex < text.length )
 				cursorIndex++;
-				onCursorChange();
-			}
 		case K.HOME:
-			if( multiline && !K.isDown(K.CTRL)) {
+			if( multiline ) {
 				var currentLine = getCurrentLine();
 				cursorIndex = currentLine.startIndex;
 			} else cursorIndex = 0;
-			onCursorChange();
 		case K.END:
-			if( multiline && !K.isDown(K.CTRL)) {
+			if( multiline ) {
 				var currentLine = getCurrentLine();
 				cursorIndex = currentLine.startIndex + currentLine.value.length - 1;
-			} else cursorIndex = getTextLength();
-			onCursorChange();
+			} else cursorIndex = text.length;
 		case K.BACKSPACE, K.DELETE if( selectionRange != null ):
 			if( !canEdit ) return;
 			beforeChange();
 			cutSelection();
 			onChange();
 		case K.DELETE:
-			if( cursorIndex < getTextLength() && canEdit ) {
+			if( cursorIndex < text.length && canEdit ) {
 				beforeChange();
-				if( selectionRange == null )
-					selectionRange = { start : cursorIndex, length : K.isDown(K.CTRL) ? getWordEnd() - cursorIndex : 1 };
-				cutSelection(false);
+				var end = K.isDown(K.CTRL) ? getWordEnd() : cursorIndex + 1;
+				text = text.substr(0, cursorIndex) + text.substr(end);
 				onChange();
 			}
 		case K.BACKSPACE:
 			if( cursorIndex > 0 && canEdit ) {
 				beforeChange();
-				if( selectionRange == null ) {
-					var newIndex = K.isDown(K.CTRL) ? getWordStart() : cursorIndex - 1;
-					selectionRange = { start : newIndex , length : cursorIndex - newIndex };
-				}
-				cutSelection(true);
+				var end = cursorIndex;
+				cursorIndex = K.isDown(K.CTRL) ? getWordStart() : cursorIndex - 1;
+				text = text.substr(0, cursorIndex) + text.substr(end);
 				onChange();
 			}
 		case K.ESCAPE:
@@ -261,10 +241,14 @@ class TextInput extends Text {
 			if(!multiline) {
 				cursorIndex = -1;
 				interactive.blur();
-				if( canEdit ) onSubmit();
 				return;
-			} else if( canEdit ) {
-				inputText("\n");
+			} else {
+				beforeChange();
+				if( selectionRange != null )
+					cutSelection();
+				text = text.substr(0, cursorIndex) + '\n' + text.substr(cursorIndex);
+				cursorIndex++;
+				onChange();
 			}
 		case K.Z if( K.isDown(K.CTRL) ):
 			if( undo.length > 0 && canEdit ) {
@@ -282,9 +266,9 @@ class TextInput extends Text {
 			return;
 		case K.A if (K.isDown(K.CTRL)):
 			if (text != "") {
-				cursorIndex = getTextLength();
-				selectionRange = {start: 0, length: cursorIndex};
-				onCursorChange();
+				cursorIndex = text.length;
+				selectionRange = {start: 0, length: text.length};
+				selectionSize = 0;
 			}
 			return;
 		case K.C if (K.isDown(K.CTRL)):
@@ -303,16 +287,27 @@ class TextInput extends Text {
 		case K.V if (K.isDown(K.CTRL)):
 			if( !canEdit ) return;
 			var t = hxd.System.getClipboardText();
-			if( t != null && t.length > 0 )
-				inputText(t.split("\r\n").join("\n").split("\r").join("\n"));
-		case K.TAB if( insertTabs != null && canEdit ):
-			inputText(insertTabs);
+			if( t != null && t.length > 0 ) {
+				beforeChange();
+				if( selectionRange != null )
+					cutSelection();
+				text = text.substr(0, cursorIndex) + t + text.substr(cursorIndex);
+				cursorIndex += t.length;
+				onChange();
+			}
 		default:
 			if( e.kind == EKeyDown )
 				return;
 			if( e.charCode != 0 && canEdit ) {
+
 				if( !font.hasChar(e.charCode) ) return; // don't allow chars not supported by font
-				inputText(String.fromCharCode(e.charCode));
+
+				beforeChange();
+				if( selectionRange != null )
+					cutSelection();
+				text = text.substr(0, cursorIndex) + String.fromCharCode(e.charCode) + text.substr(cursorIndex);
+				cursorIndex++;
+				onChange();
 			}
 		}
 
@@ -336,119 +331,43 @@ class TextInput extends Text {
 				selectionRange.start += selectionRange.length;
 				selectionRange.length = -selectionRange.length;
 			}
-			onCursorChange();
+			selectionSize = 0;
 
-		} else if( oldText != text || cursorIndex != oldIndex )
+		} else
 			selectionRange = null;
 
 	}
 
-	/**
-		When lineBreak is enabled and some word wrapping operation applies, the cursorIndex no
-		longer represent the position in the exact text but in the wrapped text, including
-		inserted newlines. This function allows to translate the cursor position into the position
-		into the text. Use getCursorPos to convert the text position into a cursor position.
-	**/
-	public function getTextPos( cursor : Int ) {
-		var lines = text.split("\n"); // real newlines
-		var pos = 0;
-		for( line in lines ) {
-			for( p in splitRawText(line).split("\n") ) {
-				if( cursor <= p.length )
-					return pos + cursor;
-				pos += p.length;
-				cursor -= p.length + 1;
-			}
-			pos++;
-		}
-		return hxd.Math.iclamp(pos, 0, text.length);
-	}
-
-	/**
-		See getTextPos()
-	**/
-	public function getCursorPos( pos : Int ) {
-		var lines = text.split("\n"); // real newlines
-		var cursor = 0;
-		var spos = 0;
-		for( line in lines ) {
-			for( p in splitRawText(line).split("\n") ) {
-				if( (pos - spos) <= p.length )
-					return (pos - spos) + cursor;
-				spos += p.length;
-				cursor += p.length + 1;
-			}
-			spos++;
-		}
-		return cursor;
-	}
-
-	/**
-		Convert a text line number into a display line number.
-		First line is 0. See getTextPos() and getCursorPos().
-	**/
-	public function getCursorLine( line : Int ) {
-		var lines = text.split("\n"); // real newlines
-		var cursor = 0;
-		for( l in lines ) {
-			if( line == 0 ) return cursor;
-			cursor += splitRawText(l).split("\n").length;
-			line--;
-		}
-		return cursor;
-	}
-
-	function inputText( t : String ) {
-		beforeChange();
-		if( selectionRange != null )
-			cutSelection();
-		var pos = getTextPos(cursorIndex);
-		text = text.substr(0, pos) + t + text.substr(pos);
-		pos += t.length;
-		cursorIndex = getCursorPos(pos);
-		onChange();
-	}
-
-	function cutSelection( ?back ) {
+	function cutSelection() {
 		if(selectionRange == null) return false;
-		var pos = getTextPos(selectionRange.start);
-		var end = getTextPos(selectionRange.start + selectionRange.length);
-		if( pos == end && back != null ) {
-			if( back ) pos-- else end++;
-		}
-		text = text.substr(0, pos) + text.substr(end);
-		cursorIndex = getCursorPos(pos);
+		cursorIndex = selectionRange.start;
+		var end = cursorIndex + selectionRange.length;
+		text = text.substr(0, cursorIndex) + text.substr(end);
 		selectionRange = null;
 		return true;
 	}
 
-	/**
-		This function is used to code the behavior of Ctrl-Left/Right word skipping.
-		By default it uses charset.isSpace but can be customized.
-	**/
-	public dynamic function isWordLimit( pos : Int ) {
-		return font.charset.isSpace(StringTools.fastCodeAt(text, pos));
-	}
-
 	function getWordEnd() {
-		var len = getTextLength();
+		var len = text.length;
 		if (cursorIndex >= len) {
-			return len;
+			return cursorIndex;
 		}
-		var ret = getTextPos(cursorIndex);
-		while (ret < len && isWordLimit(ret)) ret++;
-		while (ret < len && !isWordLimit(ret)) ret++;
-		return getCursorPos(ret);
+		var charset = hxd.Charset.getDefault();
+		var ret = cursorIndex;
+		while (ret < len && charset.isSpace(StringTools.fastCodeAt(text, ret))) ret++;
+		while (ret < len && !charset.isSpace(StringTools.fastCodeAt(text, ret))) ret++;
+		return ret;
 	}
 
 	function getWordStart() {
 		if (cursorIndex <= 0) {
-			return 0;
+			return cursorIndex;
 		}
-		var ret = getTextPos(cursorIndex);
-		while (ret > 0 && isWordLimit(ret-1)) ret--;
-		while (ret > 0 && !isWordLimit(ret-1)) ret--;
-		return getCursorPos(ret);
+		var charset = hxd.Charset.getDefault();
+		var ret = cursorIndex;
+		while (ret > 0 && charset.isSpace(StringTools.fastCodeAt(text, ret - 1))) ret--;
+		while (ret > 0 && !charset.isSpace(StringTools.fastCodeAt(text, ret - 1))) ret--;
+		return ret;
 	}
 
 	function moveCursorVertically(yDiff: Int){
@@ -472,14 +391,12 @@ class TextInput extends Text {
 			return;
 		// We're moving down from the last line, move to the end of the line
 		if( destinationIndex == lines.length) {
-			cursorIndex = getTextLength();
-			onCursorChange();
+			cursorIndex = text.length;
 			return;
 		}
 		// We're moving up from the first line, snap to beginning
 		if( destinationIndex == -1 ) {
 			cursorIndex = 0;
-			onCursorChange();
 			return;
 		}
 		var current = lines[cursorLineIndex];
@@ -504,7 +421,6 @@ class TextInput extends Text {
 				cursorIndex = destination.startIndex + cI + 1;
 				if( xOffset - currOffset < newCurrOffset - xOffset )
 					cursorIndex--;
-				onCursorChange();
 				return;
 			}
 			currOffset = newCurrOffset;
@@ -515,7 +431,6 @@ class TextInput extends Text {
 		// we can't just assume this because the last line typically won't end with a newline.
 		if( destination.line.charAt(destination.line.length-1) == "\n")
 			cursorIndex--;
-		onCursorChange();
 	}
 
 	function setState(h:TextHistoryElement) {
@@ -547,11 +462,6 @@ class TextInput extends Text {
 		if( focus ) this.focus();
 	}
 
-	public function clearUndo() {
-		undo = [];
-		redo = [];
-	}
-
 	function beforeChange() {
 		var t = haxe.Timer.stamp();
 		if( t - lastChange < 1 ) {
@@ -564,27 +474,15 @@ class TextInput extends Text {
 		while( undo.length > maxHistorySize ) undo.shift();
 	}
 
-	/**
-		The expanded text length, including inserted line breaks.
-	**/
-	public function getTextLength() {
-		getSplitLines();
-		return splitTextSize;
-	}
-
 	function getSplitLines() {
 		if( splitLines != null && !(needsRebuild || textChanged) )
 			return splitLines;
 		var lines = this.text.split('\n');
 		splitLines = [];
-		splitTextSize = 0;
 		for(l in lines) {
-			for( l in splitText(l).split('\n') ) {
+			for( l in splitText(l).split('\n') )
 				splitLines.push(l+'\n');
-				splitTextSize += l.length + 1;
-			}
 		}
-		if( splitTextSize > 0 ) splitTextSize--;
 		return splitLines;
 	}
 
@@ -639,16 +537,12 @@ class TextInput extends Text {
 		Returns a String representing currently selected text area or `null` if no text is selected.
 	**/
 	public function getSelectedText() : String {
-		if( selectionRange == null )
-			return null;
-		var pos = getTextPos(selectionRange.start);
-		var end = getTextPos(selectionRange.start + selectionRange.length);
-		return text.substr(pos, end - pos);
+		return selectionRange == null ? null : text.substr(selectionRange.start, selectionRange.length);
 	}
 
 	override function set_text(t:String) {
 		super.set_text(t);
-		if( cursorIndex > getTextLength() ) cursorIndex = getTextLength();
+		if( cursorIndex > t.length ) cursorIndex = t.length;
 		return t;
 	}
 
@@ -739,7 +633,7 @@ class TextInput extends Text {
 
 		var lastCursorY = cursorY;
 		if( cursorIndex >= 0 && (text != cursorText || cursorIndex != cursorXIndex) ) {
-			if( cursorIndex > getTextLength() ) cursorIndex = getTextLength();
+			if( cursorIndex > text.length ) cursorIndex = text.length;
 			cursorText = text;
 			cursorXIndex = cursorIndex;
 			cursorX = getCursorXOffset();
@@ -781,7 +675,7 @@ class TextInput extends Text {
 
 				var selEnd = line.length;
 
-				if(selectionRange.start >= lineOffset + line.length || selectionRange.start + selectionRange.length < lineOffset) {
+				if(selectionRange.start > lineOffset + line.length || selectionRange.start + selectionRange.length < lineOffset) {
 					lineOffset += line.length;
 					continue;
 				}
@@ -789,9 +683,9 @@ class TextInput extends Text {
 				var selStart = Math.floor(Math.max(0, selectionRange.start - lineOffset));
 				var selEnd = Math.floor(Math.min(line.length - selStart, selectionRange.length + selectionRange.start - lineOffset - selStart));
 
-				var selectionPos = calcTextWidth(line.substr(0, selStart));
-				var selectionSize = calcTextWidth(line.substr(selStart, selEnd));
-				if( selectionRange.start + selectionRange.length == cursorIndex || selectionSize == 0 ) selectionSize += cursorTile.width; // last pixel
+				selectionPos = calcTextWidth(line.substr(0, selStart));
+				selectionSize = calcTextWidth(line.substr(selStart, selEnd));
+				if( selectionRange.start + selectionRange.length == cursorIndex ) selectionSize += cursorTile.width; // last pixel
 
 				selectionTile.dx += selectionPos;
 				selectionTile.dy += i * font.lineHeight;
@@ -826,26 +720,12 @@ class TextInput extends Text {
 	/**
 		Sets focus on this `TextInput`.
 	**/
-	public function focus( autoSelect=false ) {
+	public function focus() {
 		interactive.focus();
 		if( cursorIndex < 0 ) {
 			cursorIndex = 0;
-			if( autoSelect && text != "" && !multiline ) selectionRange = { start : 0, length : getTextLength() };
+			if( text != "" ) selectionRange = { start : 0, length : text.length };
 		}
-	}
-
-	function onBlur() {
-		cursorIndex = -1;
-		selectionRange = null;
-		hideSoftwareKeyboard(this);
-	}
-
-	function onCursorChange() {
-	}
-
-	public function blur() {
-		onBlur();
-		interactive.blur();
 	}
 
 	/**
@@ -853,12 +733,6 @@ class TextInput extends Text {
 	**/
 	public function hasFocus() {
 		return interactive.hasFocus();
-	}
-
-	/**
-		Triggered when a not multiline text input is validated with Enter
-	**/
-	public dynamic function onSubmit() {
 	}
 
 	/**

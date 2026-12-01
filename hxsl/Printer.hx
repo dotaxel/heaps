@@ -17,8 +17,6 @@ class Printer {
 	public function shaderString( s : ShaderData ) {
 		buffer = new StringBuf();
 		for( v in s.vars ) {
-			if(v.kind == Function)
-				continue;
 			addVar(v, null);
 			add(";\n");
 		}
@@ -49,7 +47,7 @@ class Printer {
 		return buffer.toString();
 	}
 
-	function addVar( v : TVar, defKind : VarKind, tabs = "", ?parent : TVar ) {
+	function addVar( v : TVar, defKind : VarKind, tabs = "", ?parent ) {
 		if( v.qualifiers != null ) {
 			for( q in v.qualifiers )
 				add("@" + (switch( q ) {
@@ -68,8 +66,6 @@ class Printer {
 				case Sampler(s): "sampler("+ s + ")";
 				case Final: "final";
 				case Flat: "flat";
-				case NoVar: "noVar";
-				case Enum(path, _): "enum(" + path + ")";
 				}) + " ");
 		}
 		if( v.kind != defKind )
@@ -79,7 +75,7 @@ class Printer {
 			case Global:
 				add("@global ");
 			case Var:
-				add("@var ");
+				add("@varying ");
 			case Param:
 				add("@param ");
 			case Input:
@@ -89,20 +85,19 @@ class Printer {
 			case Output:
 				add("@output ");
 			}
-		if( parent != null && v.parent == parent )
+		add("var ");
+		if( v.parent == parent )
 			add(v.name + (varId?"@" + v.id:""));
-		else {
-			add("var ");
+		else
 			addVarName(v);
-		}
 		add(" : ");
 		switch( v.type ) {
 		case TStruct(vl):
 			add("{");
 			var first = true;
-			for( childV in vl ) {
+			for( v in vl ) {
 				if( first ) first = false else add(", ");
-				addVar(childV,v.kind,tabs,v);
+				addVar(v,v.kind,tabs,v);
 			}
 			add("}");
 		default:

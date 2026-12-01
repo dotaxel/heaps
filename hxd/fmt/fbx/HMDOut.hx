@@ -6,8 +6,8 @@ import hxd.BufferFormat;
 
 typedef CollideParams = {
 	?useDefault : Bool,
-	?unit : Float,
-	?scale : Float,
+	?precision : Float,
+	?maxSubdiv : Int,
 	?maxConvexHulls : Int,
 	?mesh : String,
 	?shapes : Array<ShapeColliderParams>
@@ -34,6 +34,7 @@ class HMDOut extends BaseLibrary {
 	var filePath : String;
 	var tmp = haxe.io.Bytes.alloc(4);
 	var midsSortRemap : Map<Int, Int>;
+	var lod0Mids : Array<Int>;
 	public var absoluteTexturePath : Bool;
 	public var optimizeSkin = true;
 	public var optimizeMesh = false;
@@ -43,13 +44,10 @@ class HMDOut extends BaseLibrary {
 	public var modelCollides : Map<String, Array<CollideParams>> = [];
 	public var ignoreCollides : Array<String>;
 	var ignoreCollidesCache : Map<Int,Bool> = [];
-	public var collisionThresholdHeight : Null<Float>;
-	public var collisionUseLowLod : Null<Bool>;
-	public var noCollision : Null<Bool>;
+	public var collisionThresholdHeight : Float;
+	public var collisionUseLowLod : Bool;
 	public var lowPrecConfig : Map<String,Precision>;
 	public var lodsDecimation : Array<Float>;
-	public var maxUVs : Int = 0;
-	public var noColor : Bool = false;
 
 	function int32tof( v : Int ) : Float {
 		tmp.set(0, v & 0xFF);
@@ -68,6 +66,16 @@ class HMDOut extends BaseLibrary {
 		return true;
 	}
 
+	#if (sys || nodejs)
+	function tmpFile(name : String) {
+		var tmp = Sys.getEnv("TMPDIR");
+		if( tmp == null ) tmp = Sys.getEnv("TMP");
+		if( tmp == null ) tmp = Sys.getEnv("TEMP");
+		if( tmp == null ) tmp = ".";
+		return tmp+"/"+name+Date.now().getTime()+"_"+Std.random(0x1000000)+".bin";
+	}
+	#end
+
 	function buildTangents( geom : hxd.fmt.fbx.Geometry ) {
 		var verts = geom.getVertices();
 		var normals = geom.getNormals();
@@ -77,14 +85,55 @@ class HMDOut extends BaseLibrary {
 		if ( index.vidx.length > 0 && uvs[0] == null ) @:privateAccess
 			throw "Need UVs to build tangents" + (geom.lib != null ? ' in ${geom.lib.fileName}' : '');
 
-		var count = index.vidx.length;
-		var buffer = haxe.io.Bytes.alloc(count * 8 * 4);
+		#if (hl && !hl_disable_mikkt)
+		var m = new hxd.tools.Mikktspace();
+		m.buffer = new hl.Bytes(8 * 4 * index.vidx.length);
+		m.stride = 8;
+		m.xPos = 0;
+		m.normalPos = 3;
+		m.uvPos = 6;
+
+		m.indexes = new hl.Bytes(4 * index.vidx.length);
+		m.indices = index.vidx.length;
+
+		m.tangents = new hl.Bytes(4 * 4 * index.vidx.length);
+		(m.tangents:hl.Bytes).fill(0,4 * 4 * index.vidx.length,0);
+		m.tangentStride = 4;
+		m.tangentPos = 0;
+
 		var out = 0;
-		inline function w(v:Float) {
-			buffer.setFloat(out, v);
-			out += 4;
+		for( i in 0...index.vidx.length ) {
+			var vidx = index.vidx[i];
+			m.buffer[out++] = verts[vidx*3];
+			m.buffer[out++] = verts[vidx*3+1];
+			m.buffer[out++] = verts[vidx*3+2];
+
+			m.buffer[out++] = normals[i*3];
+			m.buffer[out++] = normals[i*3+1];
+			m.buffer[out++] = normals[i*3+2];
+			var uidx = uvs[0].index[i];
+
+			m.buffer[out++] = uvs[0].values[uidx*2];
+			m.buffer[out++] = uvs[0].values[uidx*2+1];
+
+			m.tangents[i<<2] = 1;
+
+			m.indexes[i] = i;
 		}
-		for( i in 0...count ) {
+
+		m.compute();
+		return m.tangents;
+		#elseif (sys || nodejs)
+		var fileName = tmpFile("mikktspace_data");
+		var outFile = fileName+".out";
+		var outputData = new haxe.io.BytesBuffer();
+		outputData.addInt32(index.vidx.length);
+		outputData.addInt32(8);
+		outputData.addInt32(0);
+		outputData.addInt32(3);
+		outputData.addInt32(6);
+		for( i in 0...index.vidx.length ) {
+			inline function w(v:Float) outputData.addFloat(v);
 			var vidx = index.vidx[i];
 			w(verts[vidx*3]);
 			w(verts[vidx*3+1]);
@@ -98,12 +147,27 @@ class HMDOut extends BaseLibrary {
 			w(uvs[0].values[uidx*2]);
 			w(uvs[0].values[uidx*2+1]);
 		}
-		var bytes = try hxd.tools.MeshTools.mikktspace(buffer, count, 8, 0, 3, 6) catch( e : String ) throw e + (filePath == null ? "" : ' ($filePath)');
-		var size = count * 4;
+		outputData.addInt32(index.vidx.length);
+		for( i in 0...index.vidx.length )
+			outputData.addInt32(i);
+		sys.io.File.saveBytes(fileName, outputData.getBytes());
+		var ret = try Sys.command("meshTools",["mikktspace",fileName,outFile]) catch( e : Dynamic ) -1;
+		if( ret != 0 ) {
+			sys.FileSystem.deleteFile(fileName);
+			throw "Failed to call 'mikktspace' executable required to generate tangent data. Please ensure it's in your PATH"+(filePath == null ? "" : ' ($filePath)');
+		}
+		var bytes = sys.io.File.getBytes(outFile);
+		var size = index.vidx.length*4;
 		var arr = new hxd.FloatBuffer(size);
 		for( i in 0...size )
 			arr[i] = bytes.getFloat(i << 2);
+		sys.FileSystem.deleteFile(fileName);
+		sys.FileSystem.deleteFile(outFile);
 		return arr;
+		#else
+		throw "Tangent generation is not supported on this platform";
+		return ([] : Array<Float>);
+		#end
 	}
 
 	function updateNormals( g : Geometry, vbuf : hxd.FloatBuffer, idx : Array<Array<Int>> ) {
@@ -148,8 +212,10 @@ class HMDOut extends BaseLibrary {
 		}
 		var realIdx = new hxd.IndexBuffer();
 		for( idx in idx ) {
-			if ( idx == null )
+			if ( idx == null ) {
+				trace("Empty list of vertex indexes");
 				continue;
+			}
 			for( i in idx )
 				realIdx.push(pmap[i]);
 		}
@@ -216,27 +282,84 @@ class HMDOut extends BaseLibrary {
 	}
 
 	function optimize( vbuf : hxd.FloatBuffer, vertexFormat : hxd.BufferFormat, ibuf : Array<Int>, startIndex : Int, decimationFactor : Float ) {
+		var optimizedVbuf : hxd.FloatBuffer;
 		decimationFactor = hxd.Math.clamp(decimationFactor);
+
+		#if ( hl && hl_ver >= version("1.15.0") )
 		var vertexSize = vertexFormat.stride << 2;
 		var vertexCount = Std.int(vbuf.length / vertexFormat.stride);
-		var vertices = haxe.io.Bytes.alloc(vertexCount * vertexSize);
-		for( i in 0...vertexCount * vertexFormat.stride )
-			vertices.setFloat(i << 2, vbuf[i]);
+		var vertices = new hl.Bytes(vertexCount * vertexSize);
+		for ( i in 0...vbuf.length )
+			vertices.setF32(i << 2, cast(vbuf[i], Single));
 		var indexCount = ibuf.length;
-		var indices = haxe.io.Bytes.alloc(indexCount << 2);
-		for( i => idx in ibuf )
-			indices.setInt32(i << 2, idx);
-		var targetIndexCount = decimationFactor > 0.0 ? Std.int(indexCount * (1.0 - decimationFactor)) : -1;
-		var r = try hxd.tools.MeshTools.optimize(vertices, vertexCount, vertexSize, indices, indexCount, targetIndexCount, decimationFactor) catch( e : String ) throw e + (filePath == null ? "" : ' ($filePath)');
-		if( r == null )
-			return vbuf;
-		var optimizedVbuf = new hxd.FloatBuffer();
-		optimizedVbuf.resize(r.vertexCount * vertexFormat.stride);
-		for( i in 0...r.vertexCount * vertexFormat.stride )
-			optimizedVbuf[i] = vertices.getFloat(i << 2);
-		ibuf.resize(r.indexCount);
-		for( i in 0...r.indexCount )
-			ibuf[i] = indices.getInt32(i << 2) + startIndex;
+		var indices = new hl.Bytes(indexCount * 4);
+		for ( i => idx in ibuf )
+			indices.setI32(i << 2, idx);
+
+		var remap = new hl.Bytes(vertexCount * 4);
+		var uniqueVertexCount = hxd.tools.MeshOptimizer.generateVertexRemap(remap, indices, indexCount, vertices, vertexCount, vertexSize);
+		hxd.tools.MeshOptimizer.remapIndexBuffer(indices, indices, indexCount, remap);
+		hxd.tools.MeshOptimizer.remapVertexBuffer(vertices, vertices, vertexCount, vertexSize, remap);
+		vertexCount = uniqueVertexCount;
+		if ( decimationFactor > 0.0 ) {
+			var options = hxd.tools.MeshOptimizer.SimplifyOptions.LockBorder | hxd.tools.MeshOptimizer.SimplifyOptions.Prune;
+			indexCount = hxd.tools.MeshOptimizer.simplify(indices, indices, indexCount, vertices, vertexCount, vertexSize, Std.int(indexCount * (1.0 - decimationFactor)), decimationFactor, options, null);
+		}
+		hxd.tools.MeshOptimizer.optimizeVertexCache(indices, indices, indexCount, vertexCount);
+		hxd.tools.MeshOptimizer.optimizeOverdraw(indices, indices, indexCount, vertices, vertexCount, vertexSize, 1.05);
+		vertexCount = hxd.tools.MeshOptimizer.optimizeVertexFetch(vertices, indices, indexCount, vertices, vertexCount, vertexSize);
+
+		optimizedVbuf = new hxd.FloatBuffer();
+		optimizedVbuf.resize(vertexCount * vertexFormat.stride);
+		for ( i in 0...vertexCount * vertexFormat.stride )
+			optimizedVbuf[i] = vertices.getF32(i << 2);
+		ibuf.resize(indexCount);
+		for ( i in 0...indexCount )
+			ibuf[i] = indices.getI32(i << 2) + startIndex;
+
+		#elseif (sys || nodejs)
+		var fileName = tmpFile("meshTools_data");
+		var outFile = fileName+".out";
+
+		var vertexSize = vertexFormat.stride << 2;
+		var vertexCount = Std.int(vbuf.length / vertexFormat.stride);
+
+		var outputData = new haxe.io.BytesBuffer();
+		outputData.addInt32(vertexCount);
+		outputData.addInt32(vertexSize);
+		for( v in vbuf )
+			outputData.addFloat(v);
+		var indexCount = ibuf.length;
+		outputData.addInt32(indexCount);
+		for( i in ibuf )
+			outputData.addInt32(i);
+		sys.io.File.saveBytes(fileName, outputData.getBytes());
+		var ret = if (decimationFactor > 0.0)
+			try Sys.command("meshTools",["simplify",fileName,outFile,'${Std.int(indexCount * (1.0 - decimationFactor))}','${decimationFactor}']) catch( e : Dynamic ) -1;
+		else
+			try Sys.command("meshTools",["optimize",fileName,outFile]) catch( e : Dynamic ) -1;
+
+		if( ret != 0 ) {
+			sys.FileSystem.deleteFile(fileName);
+			throw "Failed to call 'meshTools' executable required to generate optimized mesh. Please ensure it's in your PATH"+(filePath == null ? "" : ' ($filePath)');
+		}
+		var input = sys.io.File.getBytes(outFile);
+		var pos = 1;
+		vertexCount = input.getInt32(0);
+		optimizedVbuf = new hxd.FloatBuffer();
+		optimizedVbuf.resize(vertexCount * vertexFormat.stride);
+		for ( i in 0...vertexCount * vertexFormat.stride )
+			optimizedVbuf[i] = input.getFloat(4 * pos++);
+		indexCount = input.getInt32(4 * pos++);
+		ibuf.resize(indexCount);
+		for ( i in 0...indexCount )
+			ibuf[i] = input.getInt32(4 * pos++) + startIndex;
+		sys.FileSystem.deleteFile(fileName);
+		sys.FileSystem.deleteFile(outFile);
+		#else
+		optimizedVbuf = vbuf;
+		#end
+
 		return optimizedVbuf;
 	}
 
@@ -246,9 +369,7 @@ class HMDOut extends BaseLibrary {
 		var verts = geom.getVertices();
 		var normals = geom.getNormals();
 		var uvs = geom.getUVs();
-		if( maxUVs > 0 && uvs.length > maxUVs )
-			uvs = uvs.slice(0, maxUVs);
-		var colors = noColor ? null : geom.getColors();
+		var colors = geom.getColors();
 		var mats = geom.getMaterials();
 		var index = geom.getPolygons();
 
@@ -738,7 +859,7 @@ class HMDOut extends BaseLibrary {
 		return { lodLevel : -1, modelName : null };
 	}
 
-	function buildGeomCollider( targetModel : Model, colliderModel : Model, vbuf : FloatBuffer, ibufs : Array<Array<Int>>, dataOut : haxe.io.BytesOutput ) : MeshCollider {
+	function buildGeomCollider( vbuf : FloatBuffer, ibufs : Array<Array<Int>>, dataOut : haxe.io.BytesOutput ) : MeshCollider {
 		var vertexCount = Std.int(vbuf.length / 3);
 		var indexCount = 0;
 		for( idx in ibufs ) {
@@ -758,24 +879,10 @@ class HMDOut extends BaseLibrary {
 		collider.vertexPosition = dataOut.length;
 		collider.vertexCount = vertexCount;
 		collider.indexCount = indexCount;
-		var mat : h3d.Matrix;
-		if (legacySkinImport) {
-			mat = colliderModel.skin != null && colliderModel.skin.joints.length > 0 ? colliderModel.skin.joints[0].position.toMatrix() : colliderModel.position.toMatrix();
-		}
-		else {
-			mat = colliderModel.position.toMatrix();
-			if (colliderModel.skin != null)
-				mat.multiply(mat, colliderModel.skin.joints[0].position.toMatrix());
-		}
-		var invTargetModelMat = targetModel.position.toMatrix().getInverse();
-		mat.multiply(mat, invTargetModelMat);
-		var tmpVec = new h3d.Vector();
 		iterVertex(function(x, y, z) {
-			tmpVec.set(x, y, z);
-			tmpVec.transform(mat);
-			dataOut.writeFloat(tmpVec.x);
-			dataOut.writeFloat(tmpVec.y);
-			dataOut.writeFloat(tmpVec.z);
+			dataOut.writeFloat(x);
+			dataOut.writeFloat(y);
+			dataOut.writeFloat(z);
 		});
 
 		var is32 = vertexCount > 0x10000;
@@ -794,7 +901,8 @@ class HMDOut extends BaseLibrary {
 		return collider;
 	}
 
-	function buildAutoColliders( targetModel : Model, colliderModel : Model, d : hxd.fmt.hmd.Data, vbuf : FloatBuffer, ibufs : Array<Array<Int>>, mids : Array<Int>, bounds : h3d.col.Bounds, generateCollides : CollideParams, dataOut : haxe.io.BytesOutput ) : ConvexHullsCollider {
+
+	function buildAutoColliders( d : hxd.fmt.hmd.Data, vbuf : FloatBuffer, ibufs : Array<Array<Int>>, mids : Array<Int>, bounds : h3d.col.Bounds, generateCollides : CollideParams, dataOut : haxe.io.BytesOutput ) : ConvexHullsCollider {
 		// Format data for our convex hull algorithm
 		var vertices : Array<Float> = [];
 		var indexes : Array<Int> = [];
@@ -804,23 +912,13 @@ class HMDOut extends BaseLibrary {
 		for(idx in ibufs)
 			indexCount += idx == null ? 0 : idx.length;
 
-		var mat = colliderModel.position.toMatrix();
-		if (!legacySkinImport) {
-			if (colliderModel.skin != null)
-				mat.multiply(mat, colliderModel.skin.joints[0].position.toMatrix());
-		}
-		var invTargetModelMat = targetModel.position.toMatrix().getInverse();
-		mat.multiply(mat, invTargetModelMat);
-		var tmpVec = new h3d.Vector();
 		for (i in 0...vertexCount) {
 			var x = vbuf[i * 3];
 			var y = vbuf[i * 3 + 1];
 			var z = vbuf[i * 3 + 2];
-			tmpVec.set(x, y, z);
-			tmpVec.transform(mat);
-			vertices.push(tmpVec.x);
-			vertices.push(tmpVec.y);
-			vertices.push(tmpVec.z);
+			vertices.push(x);
+			vertices.push(y);
+			vertices.push(z);
 		}
 
 		for ( idx => ibuf in ibufs ) {
@@ -842,12 +940,12 @@ class HMDOut extends BaseLibrary {
 
 		// Compute convex hulls shapes with hmd data
 		var dim = bounds.dimension();
-		if( generateCollides.unit == null || generateCollides.unit < 0 )
-			throw 'Invalid collide unit ${generateCollides.unit} for ${colliderModel.getObjectName()} in $fileName';
-		var resolution = Math.ceil(dim / generateCollides.unit);
-		var params = { maxConvexHulls: generateCollides.maxConvexHulls, resolution: resolution };
+		var prec = Math.min(dim, generateCollides.precision);
+		var subdiv = Math.ceil(dim / prec);
+		subdiv = Math.imin(subdiv, generateCollides.maxSubdiv);
+
+		var params = { maxConvexHulls: generateCollides.maxConvexHulls, maxResolution: subdiv * subdiv * subdiv };
 		var convexHulls = hxd.fmt.hmd.Data.ConvexHullsCollider.buildConvexHulls(vertices, indexes, params);
-		convexHulls = [ for (idx in 0...convexHulls.length) hxd.fmt.hmd.Data.ConvexHullsCollider.scale(convexHulls[idx].vertices, convexHulls[idx].indexes, generateCollides.scale) ];
 
 		// Create convex hulls colliders
 		var collider = new ConvexHullsCollider();
@@ -936,9 +1034,8 @@ class HMDOut extends BaseLibrary {
 		var root = buildHierarchy().root;
 		var objects = [], joints = [], skins = [], foundSkin : Array<TmpObject> = null;
 		var uid = 0;
-
 		function indexRec( t : TmpObject ) {
-			if (t.isJoint) {
+			if( t.isJoint ) {
 				joints.push(t);
 			} else {
 				var isSkin = false;
@@ -999,55 +1096,31 @@ class HMDOut extends BaseLibrary {
 			if( models.length == 0 ) continue;
 			if( models.length > 1 ) throw "Single skin applied to multiple models not supported";
 			var m = models[0];
-			for( o2 in objects ) {
+			for( o2 in objects )
 				if( o2.model == m ) {
-					if (legacySkinImport) {
-						foundSkin.push(o);
-						o2.skin = o;
-						if( o.model == null ) o.model = m;
-						ignoreMissingObject(m.getId()); // make sure we don't store animation for the model (only skin object has one)
-						// copy parent
-						var p = o.parent;
-						if( p != o2 ) {
-							o2.parent.childs.remove(o2);
-							o2.parent = p;
-							if( p != null ) p.childs.push(o2) else root = o2;
-						}
-						// remove skin from hierarchy
-						if( p != null ) p.childs.remove(o);
-						// move not joint to new parent
-						// (only first level, others will follow their respective joint)
-						for( c in o.childs.copy() ) {
-							if( !c.isJoint ) {
-								o.childs.remove(c);
-								o2.childs.push(c);
-								c.parent = o2;
-							}
-						}
+					foundSkin.push(o);
+					o2.skin = o;
+					if( o.model == null ) o.model = m;
+					ignoreMissingObject(m.getId()); // make sure we don't store animation for the model (only skin object has one)
+					// copy parent
+					var p = o.parent;
+					if( p != o2 ) {
+						o2.parent.childs.remove(o2);
+						o2.parent = p;
+						if( p != null ) p.childs.push(o2) else root = o2;
 					}
-					else {
-						for (c in o.childs) {
-							if (c.isJoint) {
-								if (o2.rootJoints == null)
-									o2.rootJoints = [];
-								o2.rootJoints.push(c);
-
-								if (c.model.name.toLowerCase().indexOf("root") < 0)
-									continue;
-
-								var jDef = getDefaultMatrixes(c.model);
-								var modelDef = getDefaultMatrixes(m);
-
-								var newDef = new DefaultMatrixes();
-								newDef.fromMatrix(modelDef.toMatrix(false).multiplied(jDef.toMatrix(false).getInverse()));
-								defaultModelMatrixes.set(m.getId(), newDef);
-							}
+					// remove skin from hierarchy
+					if( p != null ) p.childs.remove(o);
+					// move not joint to new parent
+					// (only first level, others will follow their respective joint)
+					for( c in o.childs.copy() )
+						if( !c.isJoint ) {
+							o.childs.remove(c);
+							o2.childs.push(c);
+							c.parent = o2;
 						}
-					}
-
 					break;
 				}
-			}
 		}
 
 		// we need to have ignored skins objects anims first
@@ -1092,24 +1165,18 @@ class HMDOut extends BaseLibrary {
 		var hgeomCol = new Map();
 		var hmat = new Map<Int,Int>();
 		var hlods = new Map<String, Array<Index<Model>>>();
-		var lods0Mids : Map<String, Array<Int>> = new Map();
 		var index = 0;
 		for( o in objects ) {
 
 			o.index = index++;
 
 			var model = new Model();
+			var ref = o.skin == null ? o : o.skin;
+
 			model.name = o.model == null ? null : o.model.getName();
 			model.parent = o.parent == null || o.parent.isJoint ? -1 : o.parent.index;
 			model.follow = o.parent != null && o.parent.isJoint ? o.parent.model.getName() : null;
-			var m : DefaultMatrixes;
-			if (legacySkinImport) {
-				var ref = o.skin == null ? o : o.skin;
-				m = ref.model == null ? new hxd.fmt.fbx.BaseLibrary.DefaultMatrixes() : getDefaultMatrixes(ref.model);
-			}
-			else {
-				m = o.model == null ? new hxd.fmt.fbx.BaseLibrary.DefaultMatrixes() : getDefaultMatrixes(o.model);
-			}
+			var m = ref.model == null ? new hxd.fmt.fbx.BaseLibrary.DefaultMatrixes() : getDefaultMatrixes(ref.model);
 			var p = new Position();
 			p.x = m.trans == null ? 0 : -m.trans.x;
 			p.y = m.trans == null ? 0 : m.trans.y;
@@ -1218,48 +1285,27 @@ class HMDOut extends BaseLibrary {
 			var g = getChild(o.model, "Geometry");
 
 			var skin = null;
-			if (legacySkinImport) {
-				if( o.skin != null ) {
-					var rootJoints = [];
-					for( c in o.skin.childs )
-						if( c.isJoint )
-							rootJoints.push(c.joint);
-					skin = createSkin(hskins, tmpGeom, rootJoints);
-					if( skin.boundJoints.length > maxBonesPerSkin ) {
-						var g = new hxd.fmt.fbx.Geometry(this, g);
-						var idx = g.getIndexes();
-						skin.split(maxBonesPerSkin, [for( i in idx.idx ) idx.vidx[i]], mids.length > 1 ? g.getMaterialByTriangle() : null);
-					}
-					model.skin = makeSkin(skin);
+			if( o.skin != null ) {
+				var rootJoints = [];
+				for( c in o.skin.childs )
+					if( c.isJoint )
+						rootJoints.push(c.joint);
+				skin = createSkin(hskins, tmpGeom, rootJoints);
+				if( skin.boundJoints.length > maxBonesPerSkin ) {
+					var g = new hxd.fmt.fbx.Geometry(this, g);
+					var idx = g.getIndexes();
+					skin.split(maxBonesPerSkin, [for( i in idx.idx ) idx.vidx[i]], mids.length > 1 ? g.getMaterialByTriangle() : null);
 				}
-			}
-			else {
-				if( o.rootJoints != null ) {
-					skin = createSkin(hskins, tmpGeom, [for (j in o.rootJoints) j.joint]);
-					if( skin.boundJoints.length > maxBonesPerSkin ) {
-						var g = new hxd.fmt.fbx.Geometry(this, g);
-						var idx = g.getIndexes();
-						skin.split(maxBonesPerSkin, [for( i in idx.idx ) idx.vidx[i]], mids.length > 1 ? g.getMaterialByTriangle() : null);
-					}
-					model.skin = makeSkin(skin);
-				}
+				model.skin = makeSkin(skin, o.skin);
 			}
 
-			// For each LOD > 0, reorder its materials in the same order that the LOD 0
+			// Reorder materials to ensure there are in the same order for lods
 			var lodsInfos = getLODInfos(model.name);
-			if (lodsInfos.lodLevel == 0)
-				lods0Mids.set(lodsInfos.modelName, mids);
 			if (lodsInfos.lodLevel != -1) {
 				midsSortRemap = new Map<Int, Int>();
 				for (idx in 0...mids.length) {
-					var lod0Mids = lods0Mids.get(lodsInfos.modelName);
-					for (idx2 in 0...lod0Mids.length) {
-						if (mids[idx] == lod0Mids[idx2]) {
-							mids[idx] = lod0Mids[idx2];
-							midsSortRemap.set(idx, idx2);
-							break;
-						}
-					}
+					midsSortRemap.set(idx, mids[idx]);
+					mids[idx] = idx;
 				}
 			}
 
@@ -1291,13 +1337,13 @@ class HMDOut extends BaseLibrary {
 			}
 			if( gdata.materials == null )
 				model.materials = mids;
-			else if (lodsInfos.lodLevel > 0) {
-				var lod0Mids = lods0Mids.get(lodsInfos.modelName);
+			else if (lodsInfos.lodLevel > 0)
 				model.materials = [for( id in gdata.materials ) lod0Mids[id]];
-			}
 			else
 				model.materials = [for( id in gdata.materials ) mids[id]];
 
+			if (lodsInfos.lodLevel == 0)
+				lod0Mids = mids;
 			var lodsInfos = getLODInfos(model.name);
 			var lodIndex = lodsInfos.lodLevel;
 			var key = lodsInfos.modelName;
@@ -1349,54 +1395,6 @@ class HMDOut extends BaseLibrary {
 			}
 		}
 
-		// Verify that all the LODs have the same vertex format
-		for (m in d.models) {
-			if (m.lods == null || m.geometry < 0)
-				continue;
-			var format = d.geometries[m.geometry].vertexFormat;
-			for (lodIndex in m.lods) {
-				var lod = d.models[lodIndex];
-				var lodFormat = d.geometries[lod.geometry].vertexFormat;
-				if (lodFormat != format) {
-					function inputs(f : hxd.BufferFormat) return [for (i in f.getInputs()) i.name].join(", ");
-					throw '${lod.name} has a different vertex format than ${m.name} : ${inputs(lodFormat)} instead of ${inputs(format)}';
-				}
-			}
-		}
-
-		var rootIndex = -1;
-		for (i => m in d.models) {
-			if (m.parent == -1 && m.geometry == -1 && m.name == null && m.position.isIdentity()) {
-				rootIndex = i;
-				break;
-			}
-		}
-		if (rootIndex != -1) {
-			var objectCount = 0;
-			for (m in d.models) {
-				if (!m.isLOD() && !m.isCollider() && m.parent == rootIndex)
-					objectCount++;
-				if (objectCount > 1)
-					break;
-			}
-			if (objectCount == 1) {
-				d.models.remove(d.models[rootIndex]);
-				for (m in d.models) {
-					if (m.parent == rootIndex)
-						m.parent = -1;
-					else if (m.parent > rootIndex)
-						m.parent--;
-					if (m.lods != null) {
-						for (i in 0...m.lods.length) {
-							var lodIndex = m.lods[i];
-							if (lodIndex > rootIndex)
-								m.lods[i] = lodIndex - 1;
-						}
-					}
-				}
-			}
-		}
-
 		// Make colliders
 		d.colliders = [];
 		for( model in d.models ) {
@@ -1428,19 +1426,18 @@ class HMDOut extends BaseLibrary {
 				continue;
 			}
 
-			for ( idx => mc in mcs ) {
-				var isDefaultParams = mc != null && mc.useDefault;
-				var params = isDefaultParams ? generateCollides : mc;
-				var colliderType = hxd.fmt.hmd.Data.Collider.resolveColliderType(d, model, params, isDefaultParams, collisionThresholdHeight, collisionUseLowLod, noCollision);
+			for( idx => mc in mcs ) {
+				var params = mc == null && mc.useDefault ? generateCollides : mc;
+				var colliderType = hxd.fmt.hmd.Data.Collider.resolveColliderType(d, model, mc, collisionThresholdHeight, collisionUseLowLod);
 				var collider : Collider = switch (colliderType) {
 					case Empty:
 						new EmptyCollider();
-					case ConvexHulls(colliderModel):
-						var gdataCol = hgeomCol.get(colliderModel.geometry);
-						buildAutoColliders(model, colliderModel, d, gdataCol.vbuf, gdataCol.ibufs, gdataCol.mids, d.geometries[model.geometry].bounds, params, dataOut);
-					case Mesh(colliderModel):
-						var gdataCol = hgeomCol.get(colliderModel.geometry);
-						buildGeomCollider(model, colliderModel, gdataCol.vbuf, gdataCol.ibufs, dataOut);
+					case ConvexHulls(model):
+						var gdataCol = hgeomCol.get(model.geometry);
+						buildAutoColliders(d, gdataCol.vbuf, gdataCol.ibufs, gdataCol.mids, d.geometries[model.geometry].bounds, params, dataOut);
+					case Mesh(model):
+						var gdataCol = hgeomCol.get(model.geometry);
+						buildGeomCollider(gdataCol.vbuf, gdataCol.ibufs, dataOut);
 					case Shapes:
 						buildShapeColliders(params.shapes);
 					case null:
@@ -1494,9 +1491,9 @@ class HMDOut extends BaseLibrary {
 		return path;
 	}
 
-	function makeSkin( skin : h3d.anim.Skin ) {
+	function makeSkin( skin : h3d.anim.Skin, obj : TmpObject ) {
 		var s = new Skin();
-		s.name = "Skin";
+		s.name = obj.model.getName();
 		s.joints = [];
 		for( jo in skin.allJoints ) {
 			var j = new SkinJoint();
@@ -1536,14 +1533,10 @@ class HMDOut extends BaseLibrary {
 	function makePosition( m : h3d.Matrix ) {
 		var p = new Position();
 		var s = m.getScale();
-		var angles = m.getEulerAngles();
-		var r = h3d.Matrix.R(angles.x, angles.y, angles.z);
 		var q = new h3d.Quat();
-		q.initRotateMatrix(r);
-		if (Math.isNaN(q.x)) q.x = 0;
-		if (Math.isNaN(q.y)) q.y = 0;
-		if (Math.isNaN(q.z)) q.z = 0;
-		if (q.w < 0) q.negate();
+		q.initRotateMatrix(m);
+		q.normalize();
+		if( q.w < 0 ) q.negate();
 		p.sx = round(s.x);
 		p.sy = round(s.y);
 		p.sz = round(s.z);

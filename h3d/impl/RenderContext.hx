@@ -22,8 +22,6 @@ class RenderContext {
 	}
 
 	public function setCurrent() {
-		if (inst != null)
-			onContextChange();
 		inst = this;
 	}
 
@@ -38,7 +36,7 @@ class RenderContext {
 		textures.dispose();
 	}
 
-	public static inline function fillIntParam( v:Int, pos: Int, out : hxsl.Shader.ShaderParamBuffer ){
+	inline function fillIntParam( v:Int, pos: Int, out : #if hl hl.BytesAccess<hl.F32> #else h3d.shader.Buffers.ShaderBufferData #end ){
 		#if js
 		var view = new hxd.impl.TypedArray.Uint32Array(out.buffer);
 		view[pos] = v;
@@ -47,12 +45,8 @@ class RenderContext {
 		#end
 	}
 
-
-	public static function fillRec( v : Dynamic, type : hxsl.Ast.Type, out : hxsl.Shader.ShaderParamBuffer, pos : Int ) : Int {
+	function fillRec( v : Dynamic, type : hxsl.Ast.Type, out : #if hl hl.BytesAccess<hl.F32> #else h3d.shader.Buffers.ShaderBufferData #end, pos : Int ) {
 		switch( type ) {
-		case TBool:
-			out[pos] = v ? 1.0 : 0.0;
-			return 1;
 		case TInt:
 			fillIntParam(Std.int(v), pos, out);
 			return 1;
@@ -154,6 +148,7 @@ class RenderContext {
 			return len * 12;
 		case TArray(TFloat, SConst(len)):
 			var v : Array<Float> = v;
+			var size = 0;
 			var count = v.length < len ? v.length : len;
 			for( i in 0...count )
 				out[pos++] = v[i];
@@ -173,13 +168,6 @@ class RenderContext {
 			for( vv in vl )
 				tot += fillRec(Reflect.field(v, vv.name), vv.type, out, pos + tot);
 			return tot;
-		case TTextureHandle:
-			var v : h3d.mat.TextureHandle = v;
-			fillIntParam(v.handle.low, pos, out);
-			fillIntParam(v.handle.high, pos + 1, out);
-		case TBufferHandle:
-			var v : h3d.BufferHandle = v;
-			fillIntParam(v.handle, pos, out);
 		default:
 			throw "assert " + type;
 		}
@@ -226,27 +214,16 @@ class RenderContext {
 		inline function fill(buf:h3d.shader.Buffers.ShaderBuffers, s:hxsl.RuntimeShader.RuntimeShaderData) {
 			var g = s.globals;
 			var ptr = getPtr(buf.globals);
-			var thid = s.paramsTexHandleCount;
-			var bhid = s.paramsBufHandleCount;
 			while( g != null ) {
-				var v : Dynamic = globals.fastGet(g.gid);
+				var v = globals.fastGet(g.gid);
 				if( v == null )
 					throw "Missing global value " + g.path;
-				switch ( g.type ) {
-				case TTextureHandle: buf.texHandles[thid++] = v;
-				case TBufferHandle:	buf.bufHandles[bhid++] = v;
-				default:
-				}
 				fillRec(v, g.type, ptr, g.pos);
 				g = g.next;
 			}
 		}
 		fill(buf.vertex, s.vertex);
 		if( s.fragment != null ) fill(buf.fragment, s.fragment);
-	}
-
-	function markTextureVisible( t : h3d.mat.Texture ) {
-		t.markVisible();
 	}
 
 	public function fillParams( buf : h3d.shader.Buffers, s : hxsl.RuntimeShader, shaders : hxsl.ShaderList, compute : Bool = false ) {
@@ -272,34 +249,32 @@ class RenderContext {
 				return v;
 			}
 			var v = getInstance(p.instance).getParamValue(p.index);
-			if( v == null && !opt ) throw "Missing param value " + curInstanceValue + "." + p.name;
+			if( v == null && !opt ) throw "Missing param value " + shaders.s + "." + p.name;
 			return v;
 		}
 		inline function fill(buf:h3d.shader.Buffers.ShaderBuffers, s:hxsl.RuntimeShader.RuntimeShaderData) {
 			var p = s.params;
 			var ptr = getPtr(buf.params);
-			var thid = 0;
-			var bhid = 0;
 			while( p != null ) {
+				var v : Dynamic;
 				if( p.perObjectGlobal == null ) {
 					var i = getInstance(p.instance);
 					switch( p.type ) {
-					case TTextureHandle:
-						var v : h3d.mat.TextureHandle = i.getParamValue(p.index);
-						if( v == null ) throw "Missing param value " + curInstanceValue + "." + p.name;
-						if( v.texture.flags.has(Streamed) ) markTextureVisible(v.texture);
-						buf.texHandles[thid++] = v;
-					case TBufferHandle:
-						var v = i.getParamValue(p.index);
-						if( v == null ) throw "Missing param value " + curInstanceValue + "." + p.name;
-						buf.bufHandles[bhid++] = v;
+					case TFloat:
+						ptr[p.pos] = i.getParamFloatValue(p.index);
+						p = p.next;
+						continue;
+					case TInt:
+						fillIntParam(Std.int(i.getParamFloatValue(p.index)), p.pos, ptr);
+						p = p.next;
+						continue;
 					default:
 					}
-					i.writeParam(p.index, p.type, ptr, p.pos);
-				} else {
-					var v = getParamValue(p, shaders);
-					fillRec(v, p.type, ptr, p.pos);
-				}
+					v = i.getParamValue(p.index);
+					if( v == null ) throw "Missing param value " + curInstanceValue + "." + p.name;
+				} else
+					v = getParamValue(p, shaders);
+				fillRec(v, p.type, ptr, p.pos);
 				p = p.next;
 			}
 			var tid = 0;
@@ -309,16 +284,10 @@ class RenderContext {
 				if( p.pos < 0 ) {
 					// is array !
 					var arr : Array<h3d.mat.Texture> = t;
-					for( i in 0...-p.pos ) {
-						var t = arr[i];
-						if( t != null && t.flags.has(Streamed) ) markTextureVisible(t);
-						buf.tex[tid++] = t;
-					}
-				} else {
-					var t : h3d.mat.Texture = t;
-					if( t != null && t.flags.has(Streamed) ) markTextureVisible(t);
+					for( i in 0...-p.pos )
+						buf.tex[tid++] = arr[i];
+				} else
 					buf.tex[tid++] = t;
-				}
 				p = p.next;
 			}
 			var p = s.buffers;
@@ -339,7 +308,4 @@ class RenderContext {
 		return Std.downcast(inst, cl);
 	}
 
-	public static dynamic function onContextChange() {
-		// Will throw 'Context has changed' down the line
-	}
 }

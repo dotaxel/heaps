@@ -6,20 +6,18 @@ class BlendshapeInstance {
 	var blendshape : Blendshape;
 	var shader : h3d.shader.Blendshape;
 
-	#if (!js || dx12)
+	#if !editor
 	var weightsBuffer : hxd.FloatBuffer;
-	var gpuWeights : h3d.Buffer;
 	#end
 
 	public function new(blendshape: Blendshape, mesh: h3d.scene.Mesh) {
 		this.blendshape = blendshape;
 		this.mesh = mesh;
+		blendshape.incref();
 
-		#if (!js || dx12)
-		weightsBuffer = new hxd.FloatBuffer(blendshape.shapes.length);
+		#if !editor
+		weightsBuffer = hxd.impl.Allocator.get().allocFloats(blendshape.shapes.length);
 		#end
-
-		alloc();
 	}
 
 	public function setBlendshapeWeight(name : String, weight : Float) {
@@ -27,35 +25,33 @@ class BlendshapeInstance {
 		if (idx == -1)
 			return;
 
-		#if (js && !dx12)
+		#if editor
 		var weights = [for (idx in 0...blendshape.shapes.length) 0.];
 		weights[idx] = weight;
 		uploadBlendshapeBytes(weights);
 		#else
-		createShader();
-		applyShader();
+		createAndApplyShader();
 
 		weightsBuffer[idx] = weight;
 
-		gpuWeights.uploadFloats(weightsBuffer, 0, blendshape.shapes.length, 0);
+		shader.weights.uploadFloats(weightsBuffer, 0, blendshape.shapes.length, 0);
 		#end
 	}
 
 	public function setBlendshapeWeights(weights: Array<Float>) {
-		#if (js && !dx12)
+		#if editor
 		uploadBlendshapeBytes(weights);
 		#else
-		createShader();
-		applyShader();
+		createAndApplyShader();
 
 		for (wIdx => w in weights)
 			weightsBuffer[wIdx] = w;
 
-		gpuWeights.uploadFloats(weightsBuffer, 0, blendshape.shapes.length, 0);
+		shader.weights.uploadFloats(weightsBuffer, 0, blendshape.shapes.length, 0);
 		#end
 	}
 
-	#if (js && !dx12)
+	#if editor
 	public function uploadBlendshapeBytes(weights : Array<Float>) @:privateAccess {
 		var hmdModel = blendshape.hmdModel;
 		if (hmdModel.buffer == null || hmdModel.buffer.isDisposed())
@@ -139,39 +135,24 @@ class BlendshapeInstance {
 	}
 	#end
 
-	#if (!js || dx12)
-	function createShader() {
+	#if !editor
+	function createAndApplyShader() {
 		if (shader == null) {
 			shader = new h3d.shader.Blendshape();
 			shader.shapeCount = blendshape.shapes.length;
 			shader.vcount = @:privateAccess blendshape.hmdModel.data.vertexCount;
 			shader.offsets = blendshape.gpuOffsets;
-			shader.weights = gpuWeights;
-		}
-	}
-
-	function applyShader() {
-		for (m in mesh.getMaterials(false)) {
-			var hasShader = m.mainPass.getShader(h3d.shader.Blendshape) != null;
-			if (!hasShader)
+			shader.weights = hxd.impl.Allocator.get().ofFloats(weightsBuffer, hxd.BufferFormat.INDEX32, UniformReadWrite);
+			for (m in mesh.getMaterials(false))
 				m.mainPass.addShader(shader);
 		}
 	}
 	#end
 
-	public function alloc() {
-		blendshape.incref();
-		#if (!js || dx12)
-		gpuWeights = hxd.impl.Allocator.get().ofFloats(weightsBuffer, hxd.BufferFormat.INDEX32, UniformReadWrite);
-		createShader();
-		applyShader();
-		#end
-	}
-
 	public function dispose() {
 		blendshape.decref();
-		#if (!js || dx12)
-		hxd.impl.Allocator.get().disposeBuffer(gpuWeights);
+		#if !editor
+		hxd.impl.Allocator.get().disposeBuffer(shader.weights);
 		#end
 	}
 }
@@ -184,9 +165,9 @@ class Blendshape {
 	var hmdModel : HMDModel;
 	var shapes : Array<hxd.fmt.hmd.Data.BlendShape>;
 	var inputMapping : Array<Map<String, Int>> = [];
-	var shapesBytes:Array<{ vertexBytes : haxe.io.Bytes, remapBytes : haxe.io.Bytes }> = [];
+	var shapesBytes = [];
 
-	#if (!js || dx12)
+	#if !editor
 	var offsetsBuffer : hxd.FloatBuffer;
 	var gpuOffsets : h3d.Buffer;
 	#end
@@ -250,14 +231,14 @@ class Blendshape {
 	}
 
 	public function dispose() {
-		#if (!js || dx12)
+		#if !editor
 		hxd.impl.Allocator.get().disposeFloats(offsetsBuffer);
 		hxd.impl.Allocator.get().disposeBuffer(gpuOffsets);
 		#end
 	}
 
 	public function alloc() {
-		#if (!js || dx12)
+		#if !editor
 		offsetsBuffer = hxd.impl.Allocator.get().allocFloats(3 * hmdModel.data.vertexCount * shapes.length);
 
 		var flagOffset = 31;

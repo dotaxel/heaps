@@ -22,6 +22,7 @@ typedef TextureStat = {
 
 class MemoryManager {
 
+	static inline var MAX_MEMORY = 6144 * (1024. * 1024.); // MB
 	static inline var SIZE = 65532;
 	static var ALL_FLAGS = Type.allEnums(Buffer.BufferFlag);
 
@@ -34,19 +35,9 @@ class MemoryManager {
 	var quadIndexes16 : Indexes;
 	var triIndexes32 : Indexes;
 	var quadIndexes32 : Indexes;
-	public var bufferMemory(default, null) : Float = 0;
+	public var usedMemory(default, null) : Float = 0;
 	public var texMemory(default, null) : Float = 0;
-
-	/**
-	 	How much time a texture should be kept into memory if it's not used.
-	**/
-	public var autoDisposeKeepTime : Float = 3.0;
-
-	/**
-	 	The amount of free memory we want to keep on our GPU to allow swapping.
-	**/
-	public var autoDisposeGpuFreeMB : Float = 1024;
-
+	public var autoDisposeCooldown : Int = 60;
 	var lastAutoDispose = 0;
 
 	public function new(driver) {
@@ -88,7 +79,6 @@ class MemoryManager {
 		Might be called several times if we need to allocate a lot of memory
 	**/
 	public dynamic function garbage() {
-		if( !cleanTextures(false) ) cleanTextures(true);
 	}
 
 	public function getTriIndexes( vertices : Int ) {
@@ -112,7 +102,7 @@ class MemoryManager {
 		var nquads = ((vertices + 3) >> 2) * 6;
 		if( nquads <= SIZE )
 			return quadIndexes16;
-		if( quadIndexes32 == null || quadIndexes32.count < nquads ) {
+		if( quadIndexes32 == null || quadIndexes32.count < vertices ) {
 			var sz = 1 << 17;
 			while( sz < nquads ) sz <<= 1;
 			var bytes = haxe.io.Bytes.alloc(sz << 2);
@@ -140,14 +130,19 @@ class MemoryManager {
 		if( b.vbuf != null ) return;
 
 		var mem = b.getMemSize();
+
 		if( mem == 0 ) return;
 
-		autoDisposeMemory();
-		while( (b.vbuf = driver.allocBuffer(b)) == null ) {
+		while( usedMemory + mem > MAX_MEMORY || (b.vbuf = driver.allocBuffer(b)) == null ) {
+
 			if( driver.isDisposed() ) return;
-			tryFreeMemory();
+
+			var size = usedMemory;
+			garbage();
+			if( usedMemory == size )
+				throw "Memory full (" + Math.fceil(size / 1024) + " KB," + buffers.length + " buffers)";
 		}
-		bufferMemory += mem;
+		usedMemory += mem;
 		buffers.push(b);
 	}
 
@@ -157,40 +152,30 @@ class MemoryManager {
 		b.vbuf = null;
 		// in case it was allocated with a previous memory manager
 		if( buffers.remove(b) )
-			bufferMemory -= b.getMemSize();
+			usedMemory -= b.getMemSize();
 	}
 
 	// ------------------------------------- TEXTURES ------------------------------------------
 
 	function memSize( t : h3d.mat.Texture ) {
-		if( t.isPlaceholder )
+		if( t.flags.has(AsyncLoading) && t.flags.has(Loading) )
 			return 4; // 1x1 pixel
-		var size = 0;
-		for( i in t.residentMip...t.mipLevels ) {
-			var w = t.width >> i; if( w == 0 ) w = 1;
-			var h = t.height >> i; if( h == 0 ) h = 1;
-			size += hxd.Pixels.calcDataSize(w,h,t.format);
+		var size = hxd.Pixels.calcDataSize(t.width,t.height,t.format);
+		if( t.mipLevels > 0 ) {
+			for( i in 1...t.mipLevels ) {
+				var w = t.width >> i; if( w == 0 ) w = 1;
+				var h = t.height >> i; if( h == 0 ) h = 1;
+				size += hxd.Pixels.calcDataSize(w,h,t.format);
+			}
 		}
 		return size * t.layerCount;
 	}
 
-	@:allow(h3d.mat.Texture.setResidentMip)
-	function setResidentMip( t : h3d.mat.Texture, mip : Int ) {
-		var prevSize = memSize(t);
-		if( !driver.setResidentMip(t, mip) )
-			return false;
-		texMemory += memSize(t) - prevSize;
-		return true;
-	}
-
 	public function cleanTextures( force = true ) {
 		textures.sort(sortByLRU);
-		var cleanupFrames = Math.ceil(autoDisposeKeepTime * hxd.Timer.fps());
-		if( cleanupFrames < 1 ) cleanupFrames = 1;
 		for( t in textures ) {
 			if( t.realloc == null || t.isDisposed() ) continue;
-			if( t.lastFrame == h3d.mat.Texture.PREVENT_AUTO_DISPOSE ) break;
-			if( force || t.lastFrame < hxd.Timer.frameCount - cleanupFrames ) {
+			if( (force || t.lastFrame < hxd.Timer.frameCount - 3600) && t.lastFrame != h3d.mat.Texture.PREVENT_AUTO_DISPOSE ) {
 				t.dispose();
 				return true;
 			}
@@ -198,38 +183,8 @@ class MemoryManager {
 		return false;
 	}
 
-	static function sortByLRU( t1 : h3d.mat.Texture, t2 : h3d.mat.Texture ) {
+	function sortByLRU( t1 : h3d.mat.Texture, t2 : h3d.mat.Texture ) {
 		return t1.lastFrame - t2.lastFrame;
-	}
-
-	public function beginFrame() {
-		if( autoDisposeGpuFreeMB > 0 && hxd.Timer.frameCount > lastAutoDispose + 60 ) {
-			var stats = driver.getMemoryUsage();
-			if( stats == null ) {
-				// disable (our driver doesn't support it anyway)
-				autoDisposeGpuFreeMB = -1;
-				return;
-			}
-			if( (stats.free/(1024*1024)) > autoDisposeGpuFreeMB || !cleanTextures(false) )
-				lastAutoDispose = hxd.Timer.frameCount; // wait a bit
-		}
-	}
-
-	function autoDisposeMemory() {
-		if( autoDisposeGpuFreeMB < 0 && hxd.Timer.frameCount > lastAutoDispose + 60 ) {
-			// if we have disabled per frame memory cleanup, or if our driver doesn't support it
-			// then let's do at least some cleanup for each allocation on a regular basis
-			// so we don't wait until our GPU returns null
-			cleanTextures(false);
-			lastAutoDispose = hxd.Timer.frameCount;
-		}
-	}
-
-	function tryFreeMemory() {
-		var size = bufferMemory + texMemory;
-		if( !cleanTextures(false) ) garbage();
-		if( bufferMemory + texMemory == size )
-			errorOutOfMemory();
 	}
 
 	@:allow(h3d.mat.Texture.dispose)
@@ -241,19 +196,22 @@ class MemoryManager {
 
 	@:allow(h3d.mat.Texture.alloc)
 	function allocTexture( t : h3d.mat.Texture ) {
-		autoDisposeMemory();
 		while( true ) {
+			var free = true;
+			if ( hxd.Timer.frameCount > lastAutoDispose + autoDisposeCooldown ) {
+				free = cleanTextures(false);
+				lastAutoDispose = hxd.Timer.frameCount;
+			}
 			t.t = t.isDepth() ? driver.allocDepthBuffer(t) : driver.allocTexture(t);
 			if( t.t != null ) break;
+
 			if( driver.isDisposed() ) return;
-			tryFreeMemory();
+			while( cleanTextures(false) ) {} // clean all old textures
+			if( !free && !cleanTextures(true) )
+				throw "Maximum texture memory reached";
 		}
 		textures.push(t);
 		texMemory += memSize(t);
-	}
-
-	public dynamic function errorOutOfMemory() {
-		throw "Failed to alloc GPU Memory (full)";
 	}
 
 	// ------------------------------------- DISPOSE ------------------------------------------
@@ -278,24 +236,22 @@ class MemoryManager {
 			b.dispose();
 		buffers = [];
 		textures = [];
-		bufferMemory = 0;
+		usedMemory = 0;
 		texMemory = 0;
 	}
 
 	// ------------------------------------- STATS ------------------------------------------
 
-	public function stats( megas = false ) {
-		var total = bufferMemory + texMemory;
-		var use = driver.getMemoryUsage();
-		inline function fmt( v : Float ) return megas ? hxd.Math.fmt(v/(1024*1024)) : v;
+	public function stats() {
+		var total = 0.;
+		for( b in buffers )
+			total += b.getMemSize();
 		return {
 			bufferCount : buffers.length,
-			bufferMemory : fmt(bufferMemory),
-			totalMemory : fmt(use == null ? bufferMemory + texMemory : use.allocated),
+			bufferMemory : total,
+			totalMemory : usedMemory + texMemory,
 			textureCount : textures.length,
-			textureMemory : fmt(texMemory),
-			otherMemory : use == null ? 0 : fmt(use.allocated - total) /* remaining memory that we don't know about */,
-			maxMemory : use == null ? 0 : fmt(use.total),
+			textureMemory : texMemory,
 		};
 	}
 
@@ -345,7 +301,7 @@ class MemoryManager {
 				all.push(inf);
 			}
 			inf.count++;
-			var size = b.getMemSize();
+			var size = b.vertices * b.format.stride * 4;
 			inf.size += size;
 			addStack("buffer", b.allocPos, inf.stacks, size);
 		}

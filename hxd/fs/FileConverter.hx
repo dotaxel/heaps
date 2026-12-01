@@ -7,7 +7,7 @@ typedef ConvertConfig = {
 	var rules : Array<ConvertRule>;
 }
 
-typedef ConvertRule = { pt : ConvertPattern, cmd : ConvertCommand, priority : Int, version : Int };
+typedef ConvertRule = { pt : ConvertPattern, cmd : ConvertCommand, priority : Int };
 
 enum ConvertPattern {
 	Filename( name : String );
@@ -24,21 +24,10 @@ typedef ConvertCommand = {
 	?then : ConvertCommand
 }
 
-typedef ConvertCacheItem = {
-	out : String,
-	ver : Null<Int>,
-	time : Int,
-	size : Int,
-	hash : String,
-	localParamsHash : Null<String>,
-	localContextJson : Null<String>,
-}
-
 class FileConverter {
 
 	// Date implementation has a second resolution on some platforms.
 	public static final FILE_TIME_PRECISION = 1000;
-	public static var CACHE_SAVE_MAX_PENDING = 50;
 
 	public var configuration(default,null) : String;
 
@@ -46,10 +35,8 @@ class FileConverter {
 	var tmpDir : String;
 	var configs : Map<String,ConvertConfig> = new Map();
 	var defaultConfig : ConvertConfig;
-	var cache : Map<String,Array<ConvertCacheItem>>;
+	var cache : Map<String,Array<{ out : String, time : Int, hash : String, ver : Null<Int>, milliseconds : Null<Int>, localParamsHash : Null<String>, localContextJson : Null<String> }>>;
 	var cacheTime : Float;
-	var cacheChanges : Array<{ file : String, item : ConvertCacheItem }> = [];
-	var cacheSaveScheduled : Bool = false;
 
 	static var extraConfigs:Array<Dynamic> = [];
 
@@ -76,14 +63,6 @@ class FileConverter {
 		return conf;
 	}
 
-	static function sha1( bytes : haxe.io.Bytes ) : String {
-		#if nodejs
-		return js.node.Crypto.createHash("sha1").update(js.node.Buffer.hxFromBytes(bytes)).digest("hex");
-		#else
-		return haxe.crypto.Sha1.make(bytes).toHex();
-		#end
-	}
-
 	public function new(baseDir,configuration) {
 		this.baseDir = baseDir;
 		this.configuration = configuration;
@@ -108,19 +87,13 @@ class FileConverter {
 	function makeConfig( obj : Dynamic ) {
 		var cfg : ConvertConfig = {
 			obj : obj,
-			rules : []
+			rules : [],
 		};
-		var versions : Map<String, Int>= [];
-		var ver = Reflect.field(obj,"fs.convertVersion");
-		if ( ver != null )
-			for( f in Reflect.fields(ver) )
-				versions.set(f, Reflect.field(ver, f));
 		var def = Reflect.field(obj,"fs.convert");
 		var conf = Reflect.field(obj,"fs.convert."+configuration);
 		var merge = mergeRec(def, conf);
 		for( f in Reflect.fields(merge) ) {
-			var v : Dynamic = Reflect.field(merge,f);
-			var cmd = makeCommmand(v);
+			var cmd = makeCommmand(Reflect.field(merge,f));
 			var pt = if( f.charCodeAt(0) == "^".code ) {
 				f = f.split("\\/").join("/").split("/").join("\\/");
 				Regexp(new EReg(f,"i"));
@@ -131,9 +104,7 @@ class FileConverter {
 				Wildcard;
 			else
 				Filename(f);
-			var destExt = v is String ? v : v.convert;
-			var version = versions.get(destExt) ?? 0;
-			cfg.rules.push({ pt : pt, cmd : cmd.cmd, priority : cmd.priority, version : version });
+			cfg.rules.push({ pt : pt, cmd : cmd.cmd, priority : cmd.priority });
 		}
 		cfg.rules.sort(sortByRulePiority);
 		return cfg;
@@ -143,14 +114,6 @@ class FileConverter {
 		if( r1.priority != r2.priority )
 			return r2.priority - r1.priority;
 		return r1.pt.getIndex() - r2.pt.getIndex();
-	}
-
-	static function statTimeAndSize( path : String ) {
-		var s = sys.FileSystem.stat(path);
-		return {
-			time : hxd.Math.max(s.mtime.getTime(), s.ctime.getTime()),
-			size : s.size,
-		};
 	}
 
 	function loadConvert( name : String ) {
@@ -190,25 +153,11 @@ class FileConverter {
 			return v;
 		if( v is Array ) {
 			var a : Array<Dynamic> = v;
-			var s = "[";
-			var first = true;
-			for( v in a ) {
-				s += first?"":",";
-				first = false;
-				s += formatValue(v);
-			}
-			return s + "]";
+			return [for( v in a ) formatValue(v)].toString();
 		}
 		if( v is haxe.ds.StringMap ) {
 			var m : haxe.ds.StringMap<Dynamic> = v;
-			var s = "[";
-			var first = true;
-			for( k=>v in m ) {
-				s += first?"":",";
-				first = false;
-				s += formatValue(k)+"_"+formatValue(v);
-			}
-			return s + "]";
+			return [for( k=>v in m ) formatValue(k)+"_"+formatValue(v)].toString();
 		}
 		var fl = Reflect.fields(v);
 		fl.sort(Reflect.compare);
@@ -233,6 +182,10 @@ class FileConverter {
 			if( !Reflect.hasField(cp,f) )
 				Reflect.setField(cp, f, Reflect.field(b,f));
 		return cp;
+	}
+
+	function getFileTime( filePath : String ) : Float {
+		return sys.FileSystem.stat(filePath).mtime.getTime();
 	}
 
 	function loadConfig( dir : String ) : ConvertConfig {
@@ -276,20 +229,18 @@ class FileConverter {
 	}
 
 	public function run( e : LocalFileSystem.LocalEntry ) {
+		var rule = getConvertRule(e.path);
 		if( e.originalFile == null )
 			e.originalFile = e.file;
 		else
 			e.file = e.originalFile;
-		if( e.isDirectory )
-			return;
-		var rule = getConvertRule(e.path);
 		if( rule == null || rule.cmd.conv == null )
 			return;
 		e.file = e.file.substr(baseDir.length);
-		runConvert(e, rule.cmd, rule.version, rule.pt.match(Ext(_)));
+		runConvert(e, rule.cmd, rule.pt.match(Ext(_)));
 	}
 
-	function runConvert( e : LocalFileSystem.LocalEntry, cmd : ConvertCommand, version : Int, replaceExt : Bool = false ) {
+	function runConvert( e : LocalFileSystem.LocalEntry, cmd : ConvertCommand, replaceExt : Bool = false ) {
 		var outFile = tmpDir;
 		var ext = e.extension;
 		if( replaceExt && cmd.paramsStr == null && cmd.then == null )
@@ -299,7 +250,7 @@ class FileConverter {
 		if( cmd.paramsStr != null ) {
 			var paramsStr = cmd.paramsStr;
 			if( paramsStr.length > 40 )
-				paramsStr = sha1(haxe.io.Bytes.ofString(paramsStr));
+				paramsStr = haxe.crypto.Sha1.make(haxe.io.Bytes.ofString(paramsStr)).toHex();
 			outFile += "." + paramsStr;
 		}
 		var conv = null;
@@ -321,27 +272,34 @@ class FileConverter {
 			return;
 		}
 		outFile += "."+conv.destExt;
-		var baseVersion = conv.version;
-		@:privateAccess {
-			conv.version = hxd.Math.imax(version, baseVersion);
-			convertAndCache(e, outFile, conv, cmd.params);
-			conv.version = baseVersion;
-		}
+		convertAndCache(e, outFile, conv, cmd.params);
 		if( cmd.then != null ) {
 			e.file = outFile;
-			runConvert(e, cmd.then, version);
+			runConvert(e, cmd.then);
 		}
 		e.file = baseDir + outFile;
 	}
 
 	function convertAndCache( e : LocalFileSystem.LocalEntry, outFile : String, conv : Convert, params : Dynamic ) {
 		var cacheFile = baseDir + tmpDir + "cache.dat";
-		syncCache(false);
+		var time = try sys.FileSystem.stat(cacheFile).mtime.getTime() catch( e : Dynamic ) 0;
+		if( cache == null || time > cacheTime ) {
+			cache = try haxe.Unserializer.run(sys.io.File.getContent(cacheFile)) catch( e : Dynamic ) cache == null ? new Map() : cache;
+			cacheTime = time;
+		}
 		var entry = cache.get(e.file);
+		var needInsert = false;
 		if( entry == null ) {
 			entry = [];
-			cache.set(e.file, entry);
+			needInsert = true;
 		}
+		function saveCache() {
+			if( needInsert ) cache.set(e.file, entry);
+			sys.FileSystem.createDirectory(baseDir + tmpDir);
+			sys.io.File.saveContent(baseDir + tmpDir + "cache.dat", haxe.Serializer.run(cache));
+			cacheTime = Date.now().getTime();
+		}
+
 		var match = null;
 		for( e in entry ) {
 			if( e.out == outFile ) {
@@ -354,72 +312,58 @@ class FileConverter {
 			match = {
 				out : outFile,
 				time : 0,
-				size : 0,
 				hash : "",
 				ver: conv.version,
+				milliseconds : #if js 0 #else null #end,
 				localParamsHash: null,
 				localContextJson: null,
 			};
 			entry.push(match);
 		}
-
-		function saveCache() {
-			cacheChanges.push({ file : e.file, item : match });
-			if( cacheChanges.length >= CACHE_SAVE_MAX_PENDING ) {
-				syncCache(true);
-			} else if( !cacheSaveScheduled ) {
-				cacheSaveScheduled = true;
-				haxe.Timer.delay(() -> syncCache(true), 0);
-			}
-		}
-
 		var fullPath = baseDir + e.file;
 		var fullOutPath = baseDir + outFile;
 
 		if( !sys.FileSystem.exists(fullPath) ) throw "Missing "+fullPath;
 
-		var fileStat = statTimeAndSize(fullPath);
-		var fileSize = fileStat.size;
-		var time = hxd.Math.floor(fileStat.time / FILE_TIME_PRECISION);
+		var fileTime = getFileTime(fullPath);
+		var time = hxd.Math.floor(fileTime / FILE_TIME_PRECISION);
+		#if js
+		var milliseconds = hxd.Math.floor(fileTime) - time * FILE_TIME_PRECISION;
+		#else
+		var milliseconds = null;
+		#end
 		var alreadyGen = sys.FileSystem.exists(fullOutPath) && match.ver == conv.version #if disable_res_cache && false #end;
 
 		conv.params = params;
-		conv.setSource(fullPath);
+		conv.srcPath = fullPath;
 		conv.dstPath = fullOutPath;
 		conv.baseDir = baseDir;
 		conv.originalFilename = e.name;
 		var hasLocalParams = conv.hasLocalParams();
 
-		var sameTimeAndSize = match.time == time && match.size == fileSize;
-		if( alreadyGen && !hasLocalParams && match.localParamsHash == null && sameTimeAndSize ) {
+		if( alreadyGen && !hasLocalParams && match.localParamsHash == null && match.time == time #if js && (match.milliseconds == null || match.milliseconds == milliseconds ) #end ) {
 			conv.cleanup();
 			return; // not changed (time stamp)
 		}
 
-		var hash = {
-			if( sameTimeAndSize )
-				match.hash; // not changed (time stamp)
-			else
-				sha1(conv.srcBytes);
-		};
+		var content = hxd.File.getBytes(fullPath);
+		var hash = haxe.crypto.Sha1.make(content).toHex();
+		conv.srcBytes = content;
 		conv.hash = hash;
 		var localContext : Dynamic = null;
 		if( match.ver == conv.version && match.hash == hash && match.localContextJson != null ) {
 			localContext = try { haxe.Json.parse(match.localContextJson); } catch(e) { null; }
 		}
-		var localParams = try hasLocalParams ? conv.computeLocalParams(localContext) : null catch( err : haxe.Exception ) {
-			conv.cleanup();
-			throw err;
-		}
+		var localParams = hasLocalParams ? conv.computeLocalParams(localContext) : null;
 		conv.localParams = localParams;
-		var localParamsHash = localParams == null ? null : sha1(haxe.io.Bytes.ofString(formatValue(localParams)));
+		var localParamsHash = localParams == null ? null : haxe.crypto.Sha1.make(haxe.io.Bytes.ofString(formatValue(localParams))).toHex();
 		localContext = conv.getLocalContext();
 		var localContextJson = localContext == null ? null : haxe.Json.stringify(localContext);
 		if( alreadyGen && match.hash == hash && match.localParamsHash == localParamsHash ) {
 			conv.cleanup();
-			if( match.time != time || match.size != fileSize || match.localContextJson != localContextJson ) {
+			if( match.time != time || match.milliseconds != milliseconds || match.localContextJson != localContextJson ) {
 				match.time = time;
-				match.size = fileSize;
+				match.milliseconds = milliseconds;
 				match.localContextJson = localContextJson;
 				saveCache();
 			}
@@ -429,14 +373,7 @@ class FileConverter {
 		sys.FileSystem.createDirectory(fullOutPath.substr(0, fullOutPath.lastIndexOf("/")));
 
 		onConvert(conv);
-		try executeConvert(conv) catch( err : haxe.Exception ) {
-			conv.cleanup();
-			#if hl
-			hl.Api.rethrow(err);
-			#else
-			throw err;
-			#end
-		}
+		executeConvert(conv);
 		conv.cleanup();
 
 		if( !sys.FileSystem.exists(fullOutPath) )
@@ -444,7 +381,7 @@ class FileConverter {
 
 		match.ver = conv.version;
 		match.time = time;
-		match.size = fileSize;
+		match.milliseconds = milliseconds;
 		match.hash = hash;
 		match.localParamsHash = localParamsHash;
 		match.localContextJson = localContextJson;
@@ -455,53 +392,9 @@ class FileConverter {
 	dynamic function executeConvert( conv : Convert ) {
 		var prev = hxd.System.allowTimeout;
 		hxd.System.allowTimeout = false;
-		try conv.convert() catch( err : haxe.Exception ) {
-			hxd.System.allowTimeout = prev;
-			throw err;
-		}
+		conv.convert();
 		if( prev ) hxd.System.timeoutTick();
 		hxd.System.allowTimeout = prev;
-	}
-
-	function syncCache( saveToFile : Bool ) {
-		if( saveToFile )
-			cacheSaveScheduled = false;
-		var cacheFile = baseDir + tmpDir + "cache.dat";
-		var needReplay = false;
-		var time = try sys.FileSystem.stat(cacheFile).mtime.getTime() catch( e : Dynamic ) 0;
-		if( cache == null || time > cacheTime ) {
-			cache = try haxe.Unserializer.run(sys.io.File.getContent(cacheFile)) catch( e : Dynamic ) cache == null ? new Map() : cache;
-			cacheTime = time;
-			needReplay = true;
-		}
-		if( needReplay ) {
-			for( elt in cacheChanges ) {
-				var entry = cache.get(elt.file);
-				if( entry == null ) {
-					entry = [];
-					cache.set(elt.file, entry);
-				}
-				var outFile = elt.item.out;
-				var matchIdx = -1;
-				for( i => item in entry ) {
-					if( item.out == outFile ) {
-						matchIdx = i;
-						break;
-					}
-				}
-				if( matchIdx == -1 ) {
-					entry.push(elt.item);
-				} else {
-					entry[matchIdx] = elt.item;
-				}
-			}
-		}
-		if( !saveToFile || cacheChanges.length == 0 )
-			return;
-		sys.FileSystem.createDirectory(baseDir + tmpDir);
-		sys.io.File.saveContent(cacheFile, haxe.Serializer.run(cache));
-		cacheTime = try sys.FileSystem.stat(cacheFile).mtime.getTime() catch( e : Dynamic ) Date.now().getTime();
-		cacheChanges.resize(0);
 	}
 
 }

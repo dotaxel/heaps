@@ -91,7 +91,7 @@ class Interactive extends Object implements hxd.SceneEvents.Interactive {
 
 	override function onAdd() {
 		this.scene = getScene();
-		if( scene != null ) scene.invalidateEventTargets();
+		if( scene != null ) scene.addEventTarget(this);
 		super.onAdd();
 	}
 
@@ -109,21 +109,16 @@ class Interactive extends Object implements hxd.SceneEvents.Interactive {
 	{
 		super.onHierarchyMoved(parentChanged);
 		if( scene != null ) {
-			var ns = getScene();
-			if( ns == scene ) {
-				scene.invalidateEventTargets();
-			} else {
-				scene.removeEventTarget(this);
-				scene = ns;
-				if( scene != null )
-					scene.invalidateEventTargets();
-			}
+			scene.removeEventTarget(this);
+			scene = getScene();
+			if( scene != null )
+				scene.addEventTarget(this);
 		}
 	}
 
 	override function onRemove() {
 		if( scene != null ) {
-			scene.removeEventTarget(this);
+			scene.removeEventTarget(this, true);
 			scene = null;
 		}
 		super.onRemove();

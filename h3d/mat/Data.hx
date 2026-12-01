@@ -57,8 +57,6 @@ enum MipMap {
 enum Filter {
 	Nearest;
 	Linear;
-	AnisotropicNearest;
-	AnisotropicLinear;
 }
 
 enum Wrap {
@@ -97,7 +95,7 @@ enum TextureFlags {
 	**/
 	IsNPOT;
 	/**
-		Don't initially allocate the texture memory.
+		Don't initialy allocate the texture memory.
 	**/
 	NoAlloc;
 	/**
@@ -125,7 +123,7 @@ enum TextureFlags {
 	**/
 	IsArray;
 	/**
-		Allows a DDS texture to be loaded asynchronously (see hxd.res.Image.ASYNC_LOADING)
+		Allows the texture to be loaded asynchronously (requires initializating hxd.res.Image.ASYNC_LOADER)
 	**/
 	AsyncLoading;
 	/**
@@ -140,10 +138,7 @@ enum TextureFlags {
 		Tells if it's a 3D texture
 	**/
 	Is3D;
-	/**
-		The texture mip levels are streamed : its visibility is recorded with `markVisible`
-	**/
-	Streamed;
 }
 
 typedef TextureFormat = hxd.PixelFormat;
+

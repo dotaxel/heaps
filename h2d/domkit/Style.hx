@@ -92,27 +92,8 @@ class Style extends domkit.CssStyle {
 			rebuildRec(o);
 	}
 
-	static function interpInit() {
-		if( WATCH_INIT_DONE ) return;
-		WATCH_INIT_DONE = true;
-		var waitList = [];
-		function flushWait() {
-			var wl = waitList;
-			waitList = [];
-			if( ON_WATCH_CALLB != null )
-				ON_WATCH_CALLB(wl);
-		}
-		var ret = domkit.Interp.init(function(cl) {
-			if( ON_WATCH_CALLB != null ) {
-				if( waitList.length == 0 ) haxe.Timer.delay(flushWait,0);
-				waitList.push(cl);
-			}
-		});
-		if( !ret ) throw "No component found (missing hscript.LiveClass.init() macro)";
-	}
-
 	static var WATCH_INIT_DONE = false;
-	static var ON_WATCH_CALLB : Array<Class<Dynamic>> -> Void = null;
+	static var ON_WATCH_CALLB = null;
 	#end
 
 	public function stopWatchInterpComponents() {
@@ -122,22 +103,41 @@ class Style extends domkit.CssStyle {
 		#end
 	}
 
-	public function watchInterpComponents( ?customRebuild ) {
+	public function watchInterpComponents( apiFile, srcPaths : Array<String>, ?customRebuild ) {
 		#if hscript
 		if( customRebuild == null ) customRebuild = defaultInterpRebuild;
-		ON_WATCH_CALLB = function(classes) {
-			errors = [];
-			for( cl in classes )
-				onRebuild(customRebuild,cl);
-			refreshErrors();
-		};
+		ON_WATCH_CALLB = onRebuild.bind(customRebuild);
 		domkit.Interp.onError = function(msg) {
 			#if sys Sys.println(msg); #end
 			if( errors.indexOf(msg) < 0 )
 				errors.push(msg);
 			refreshErrors();
 		};
-		interpInit();
+		if( WATCH_INIT_DONE ) return;
+		WATCH_INIT_DONE = true;
+		domkit.Checker.init(apiFile);
+		var waitList = [];
+		function flushWait() {
+			var wl = waitList;
+			errors = [];
+			waitList = [];
+			for( cl in wl )
+				if( ON_WATCH_CALLB != null )
+					ON_WATCH_CALLB(cl);
+			refreshErrors();
+		}
+		var ret = domkit.Interp.init(srcPaths, function(path, callb) {
+			#if hl
+			new hl.uv.Fs(null, path, function(ev) {
+				var cl = callb();
+				if( cl != null && ON_WATCH_CALLB != null ) {
+					if( waitList.length == 0 ) haxe.Timer.delay(flushWait,0);
+					waitList.push(cl);
+				}
+			});
+			#end
+		});
+		if( !ret ) throw "No component found (invalid src path)";
 		#end
 	}
 
@@ -176,7 +176,7 @@ class Style extends domkit.CssStyle {
 			dt = hxd.Timer.elapsedTime;
 		var T0 = domkit.CssStyle.TAG;
 		for( o in currentObjects )
-			syncDirty(o.dom);
+			o.dom.applyStyle(this, true);
 		updateTime(dt);
 		return domkit.CssStyle.TAG - T0;
 	}
@@ -668,7 +668,6 @@ class Style extends domkit.CssStyle {
 				var v = dom.currentValues == null ? null : dom.currentValues[i];
 				var vs = dom.currentRuleStyles == null ? null : dom.currentRuleStyles[i];
 				var lStr = emptyDigits;
-				var importantStr = "";
 				if (vs != null) {
 					v = vs.value;
 					var f = find(files, f -> f.name == vs.pos.file);
@@ -694,19 +693,10 @@ class Style extends domkit.CssStyle {
 							lStr = '<font color="#707070">$posStr</font>';
 						}
 					}
-					var baseValue: domkit.CssValue = (vs.pos: Dynamic).value;
-					if (baseValue != null) {
-						switch (baseValue) {
-							case VLabel("important", _):
-								importantStr = ' <font color="#A00000">!important</font>';
-							default:
-						}
-					}
 				}
 				var vstr = v == null ? "???" : StringTools.htmlEscape(domkit.CssParser.valueStr(v));
 				posLines.push(lStr);
-
-				valueLines.push('<font color="#D0D0D0"> ${p.name}</font> <font color="#808080">$vstr</font>$importantStr');
+				valueLines.push('<font color="#D0D0D0"> ${p.name}</font> <font color="#808080">$vstr</font>');
 			}
 			var txt = Std.downcast(obj, h2d.HtmlText);
 			if( txt != null ) {

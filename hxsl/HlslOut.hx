@@ -46,55 +46,10 @@ class Samplers {
 
 }
 
-typedef SamplerSlotTable = {
-	var name : String;
-	var declared : Bool;
-}
-
-typedef SamplerRef = {
-	var arr : Array<Int>;
-	var slotTable : SamplerSlotTable;
-	var offset : Int;
-	var index : TExpr;
-}
-
-private class GlobalsCollect {
-
-	public var globals : Array<TGlobal> = [];
-	public var computeLayout : Array<Int> = [1,1,1];
-	public var gtypes : Map<Int,Type> = [];
-	var collectFun : TExpr -> Void;
-
-	public function new() {
-		collectFun = collect;
-	}
-
-	public function collect( e : TExpr ) {
-		switch( e.e )  {
-		case TGlobal(g):
-			var idx = g.getIndex();
-			if( !gtypes.exists(idx) ) {
-				globals.push(g);
-				gtypes.set(idx, e.t);
-			}
-		case TCall({ e : TGlobal(SetLayout) }, [{ e : TConst(CInt(x)) }, { e : TConst(CInt(y)) }, { e : TConst(CInt(z)) }]):
-			computeLayout = [x,y,z];
-		case TCall({ e : TGlobal(SetLayout) }, [{ e : TConst(CInt(x)) }, { e : TConst(CInt(y)) }]):
-			computeLayout = [x,y,1];
-		case TCall({ e : TGlobal(SetLayout) }, [{ e : TConst(CInt(x)) }]):
-			computeLayout = [x,1,1];
-		default:
-			e.iter(collectFun);
-		}
-	}
-
-}
-
-
 class HlslOut {
 
 	static var KWD_LIST = [
-		"s_input", "s_output", "_in", "_out", "in", "out", "mul", "matrix", "vector", "export", "half", "half2", "half3", "half4", "float", "double", "line", "linear", "point", "precise", "centroid", "ddx", "ddy",
+		"s_input", "s_output", "_in", "_out", "in", "out", "mul", "matrix", "vector", "export", "half", "half2", "half3", "half4", "float", "double", "line", "linear", "point", "precise",
 		"dx", // x64
 		"sample" // pssl
 	];
@@ -109,7 +64,6 @@ class HlslOut {
 		m.set(ToInt, "(int)");
 		m.set(ToFloat, "(float)");
 		m.set(ToBool, "(bool)");
-		m.set(ToUInt, "(uint)");
 		m.set(Vec2, "float2");
 		m.set(Vec3, "float3");
 		m.set(Vec4, "float4");
@@ -124,16 +78,12 @@ class HlslOut {
 		m.set(BVec3, "bool3");
 		m.set(BVec4, "bool4");
 		m.set(FragCoord,"_in.__pos__");
-		m.set(Barycentrics,"_in.__bary__");
 		m.set(FloatBitsToInt, "asint");
 		m.set(FloatBitsToUint, "asuint");
 		m.set(IntBitsToFloat, "asfloat");
 		m.set(UintBitsToFloat, "_uintBitsToFloat");
 		m.set(RoundEven, "round");
 		m.set(GroupMemoryBarrier, "GroupMemoryBarrier");
-		m.set(FindLSB, "firstbitlow");
-		m.set(FindMSB, "firstbithigh");
-		m.set(BitCount, "countbits");
 		for( g in m )
 			KWDS.set(g, true);
 		m;
@@ -150,13 +100,9 @@ class HlslOut {
 	var decls : Array<String>;
 	var kind : FunctionKind;
 	var allNames : Map<String, Int>;
-	var bindlessSamplersCount : Int;
-	var bindlessSamplers : Map<Int, Int>;
-	var samplers : Map<Int, SamplerRef>;
-	var computeLayout : Array<Int>;
+	var samplers : Map<Int, Array<Int>>;
+	var computeLayout = [1,1,1];
 	public var varNames : Map<Int,String>;
-	public var vulkan = false;
-	public var vulkanPushOffset = -1;
 
 	var varAccess : Map<Int,String>;
 	var isVertex(get,never) : Bool;
@@ -175,7 +121,6 @@ class HlslOut {
 		case VertexID: "SV_VertexID";
 		case InstanceID: "SV_InstanceID";
 		case FrontFacing: "SV_IsFrontFace";
-		case Barycentrics: "SV_Barycentrics";
 		case ComputeVar_GlobalInvocation: "SV_DispatchThreadID";
 		case ComputeVar_LocalInvocation: "SV_GroupThreadID";
 		case ComputeVar_WorkGroup: "SV_GroupID";
@@ -205,7 +150,7 @@ class HlslOut {
 		switch( t ) {
 		case TVoid:
 			add("void");
-		case TInt, TEnum(_):
+		case TInt:
 			add("int");
 		case TBytes(n):
 			add("uint"+n);
@@ -246,10 +191,6 @@ class HlslOut {
 			addArraySize(size);
 		case TChannel(n):
 			add("channel" + n);
-		case TTextureHandle:
-			add("uint2");
-		case TBufferHandle:
-			add("uint");
 		}
 	}
 
@@ -284,10 +225,7 @@ class HlslOut {
 			add('> ');
 			ident(v);
 		default:
-			if( v.type == TBool && v.kind == Param && !Tools.isConst(v) )
-				add("float");
-			else
-				addType(v.type);
+			addType(v.type);
 			add(" ");
 			ident(v);
 		}
@@ -306,7 +244,7 @@ class HlslOut {
 			var el2 = el.copy();
 			var last = el2[el2.length - 1];
 			el2[el2.length - 1] = { e : TReturn(last), t : e.t, p : last.p };
-			var e2 : TExpr = {
+			var e2 = {
 				t : TVoid,
 				e : TBlock(el2),
 				p : e.p,
@@ -330,7 +268,7 @@ class HlslOut {
 		}
 	}
 
-	function handleMeta( m : String, args : Array<Ast.Const>, callb : TExpr -> String -> Void, e, tabs ) {
+	function handleMeta( m, args : Array<Ast.Const>, callb, e, tabs ) {
 		switch( [m, args] ) {
 		default:
 			callb(e,tabs);
@@ -396,7 +334,7 @@ class HlslOut {
 		case PackNormal:
 			decl("float4 packNormal( float3 n ) { return float4((n + 1.) * 0.5,1.); }");
 		case UnpackNormal:
-			decl("float3 unpackNormal( float4 p ) { float2 normalXY = p.xy * 2. - 1.; return float3(normalXY, sqrt(1.0 - saturate(dot(normalXY,normalXY)))); }");
+			decl("float3 unpackNormal( float4 p ) { return normalize(p.xyz * 2. - 1.); }");
 		case Atan:
 			decl("float atan( float y, float x ) { return atan2(y,x); }");
 		case ScreenToUv:
@@ -436,10 +374,6 @@ class HlslOut {
 			 }");
 		case AtomicAdd:
 			decl("int atomicAdd( RWStructuredBuffer<int> buf, int index, int data ) { int val; InterlockedAdd(buf[index], data, val); return val; }");
-		case AtomicAnd:
-			decl("int atomicAnd( RWStructuredBuffer<int> buf, int index, int data ) { int val; InterlockedAnd(buf[index], data, val); return val; }");
-		case AtomicOr:
-			decl("int atomicOr( RWStructuredBuffer<int> buf, int index, int data ) { int val; InterlockedOr(buf[index], data, val); return val; }");
 		case InvLerp:
 			decl("float invLerp(float v, float a, float b) { return saturate((v - a) / (b - a)); }");
 		case TextureSize:
@@ -481,90 +415,8 @@ class HlslOut {
 			decl("int3 ivec3( int v ) { return int3(v,v,v); }");
 		case IVec4 if( args.length == 1 && args[0].t.match(TInt | TFloat)):
 			decl("int4 ivec4( int v ) { return int4(v,v,v,v); }");
-		case ResolveSampler:
-			var tt = args[1].t;
-			var tstr = getTexType(tt);
-			decl('void resolveSampler( uint2 id, $tstr tex, SamplerState sampler ) { tex = ResourceDescriptorHeap[NonUniformResourceIndex(id.x)]; sampler = SamplerDescriptorHeap[NonUniformResourceIndex(id.y)]; }');
-		case ResolveBuffer:
-			decl('void resolveBuffer( uint id, StructuredBuffer<${(args[1].t.match(TBuffer(TInt,_,_)))?"int":"float"}> buf) { buf = ResourceDescriptorHeap[NonUniformResourceIndex(id)]; }');
 		default:
 		}
-	}
-
-	function resolveSamplerRef( e : TExpr ) : { s : SamplerRef, b : Int } {
-		switch( e.e ) {
-		case TVar(v):
-			var b = bindlessSamplers.get(v.id);
-			if( b != null )
-				return { s : null, b : b };
-			var r = samplers.get(v.id);
-			if( r == null )
-				return null;
-			return { s : { arr : r.arr, slotTable : r.slotTable, offset : r.offset, index : r.index }, b : -1 };
-		case TArray(ea, index):
-			var r = resolveSamplerRef(ea);
-			if( r == null || r.s == null )
-				return r;
-			var s = r.s;
-			switch( index.e ) {
-			case TConst(CInt(i)) if( s.index == null ):
-				s.offset += i;
-			default:
-				if( s.index != null )
-					return null;
-				s.index = index;
-			}
-			return r;
-		case TBlock(el) if( el.length > 0 ):
-			return resolveSamplerRef(el[el.length - 1]);
-		default:
-			throw "Cannot resolve sampler for " + e.e;
-		}
-	}
-
-	function bindlessSamplerName( i : Int ) {
-		return vulkan ? '__BindlessSamplers_$i' : '__BindlessSamplers[$i]';
-	}
-
-	function propagateSampler( v : TVar, from : TExpr ) {
-		var r = resolveSamplerRef(from);
-		if( r == null )
-			throw "Cannot resolve sampler assigned to " + v.name;
-		if( r.s == null )
-			bindlessSamplers.set(v.id, r.b);
-		else
-			samplers.set(v.id, r.s);
-	}
-
-	function addSamplerState( e : TExpr, tabs : String ) {
-		var r = resolveSamplerRef(e);
-		if( r == null )
-			throw "Cannot resolve sampler for texture access";
-		if( r.s == null ) {
-			add(bindlessSamplerName(r.b));
-			return;
-		}
-		var s = r.s;
-		var arr = s.arr;
-		if( arr == null || s.offset < 0 || s.offset >= arr.length )
-			throw "Sampler index " + s.offset + " out of bounds";
-		if( s.index != null ) {
-			if( s.slotTable == null ) {
-				add('__Samplers[${arr[s.offset]}+');
-				addValue(s.index, tabs);
-				add(']');
-			} else {
-				var slotTable = s.slotTable;
-				if( !slotTable.declared ) {
-					slotTable.declared = true;
-					decl('static const uint ${slotTable.name}[${arr.length}] = { ${arr.join(",")} };');
-				}
-				add('__Samplers[${slotTable.name}[${s.offset}+');
-				addValue(s.index, tabs);
-				add(']]');
-			}
-		} else
-			add('__Samplers[${arr[s.offset]}]');
 	}
 
 	function addExpr( e : TExpr, tabs : String ) {
@@ -597,7 +449,19 @@ class HlslOut {
 			default:
 				throw "assert";
 			}
-			addSamplerState(args[0], tabs);
+			var offset = 0;
+			var expr = switch( args[0].e ) {
+			case TArray(e,{ e : TConst(CInt(i)) }): offset = i; e;
+			case TArray(e,{ e : TBinop(OpAdd,{e:TVar(_)},{e:TConst(CInt(_))}) }): throw "Offset in texture access: need loop unroll?";
+			default: args[0];
+			}
+			switch( expr.e ) {
+			case TVar(v):
+				var samplers = samplers.get(v.id);
+				if( samplers == null ) throw "assert";
+				add('__Samplers[${samplers[offset]}]');
+			default: throw "assert";
+			}
 			for( i in 1...args.length ) {
 				add(",");
 				addValue(args[i],tabs);
@@ -637,63 +501,6 @@ class HlslOut {
 			add(", ");
 			addValue(args[2], tabs);
 			add("))");
-		case TCall({ e : TGlobal(ResolveSampler) }, [handle, tex = { e : TVar(v)}]) if( vulkan ):
-			var tstr = getTexType(tex.t);
-			decl('[[vk::binding(0,1)]] $tstr __Bindless$tstr[];');
-			decl("[[vk::binding(1,1)]] SamplerState __BindlessSamplerHeap[];");
-			add("{ uint2 __handle = ");
-			addValue(handle, tabs);
-			add("; ");
-			addValue(tex, tabs);
-			add(' = __Bindless$tstr[NonUniformResourceIndex(__handle.x)]; ');
-			add(bindlessSamplerName(bindlessSamplersCount));
-			add(" = __BindlessSamplerHeap[NonUniformResourceIndex(__handle.y)]; }");
-			bindlessSamplers.set(v.id, bindlessSamplersCount++);
-		case TCall({ e : TGlobal(ResolveBuffer) }, [handle, buf = { e : TVar(_)}]) if( vulkan ):
-			var t = buf.t.match(TBuffer(TInt,_,_)) ? "int" : "float";
-			decl('[[vk::binding(2,1)]] StructuredBuffer<$t> __BindlessBuffer_$t[];');
-			addValue(buf, tabs);
-			add(' = __BindlessBuffer_$t[NonUniformResourceIndex(');
-			addValue(handle, tabs);
-			add(")]");
-		case TCall({ e : TGlobal( g = ResolveSampler) }, args = [handle, tex = { e : TVar(v)}]):
-			declGlobal(g, args);
-			add("resolveSampler");
-			add("(");
-			addValue(handle, tabs);
-			add(", ");
-			addValue(tex, tabs);
-			add(", ");
-			add(bindlessSamplerName(bindlessSamplersCount));
-			add(")");
-			bindlessSamplers.set(v.id, bindlessSamplersCount++);
-		case TCall({ e : TGlobal( g = ResolveBuffer) }, args = [handle, buf = { e : TVar(v)}]):
-			declGlobal(g, args);
-			add("resolveBuffer");
-			add("(");
-			addValue(handle, tabs);
-			add(", ");
-			addValue(buf, tabs);
-			add(")");
-		case TCall({ e : TGlobal(VertexAt) }, [{ e : TVar(v) }, index]):
-			add("GetAttributeAtVertex(");
-			var acc = varAccess.get(v.id);
-			if( acc != null ) add(acc);
-			ident(v);
-			add(", ");
-			addValue(index, tabs);
-			add(")");
-		case TCall(e = { e : TGlobal(g = FindMSB|FindLSB) }, args = [v]):
-			declGlobal(g, args);
-			addValue(e,tabs);
-			var channel = switch(v.t) {
-			case TInt: "";
-			case TVec(s, VInt): '$s';
-			default: throw "assert";
-			}
-			add('((uint$channel)');
-			addValue(v, tabs);
-			add(")");
 		case TCall(e = { e : TGlobal(g) }, args):
 			declGlobal(g, args);
 			switch( [g,args] ) {
@@ -802,12 +609,6 @@ class HlslOut {
 				add(",");
 				addValue(e2, tabs);
 				add(")");
-			case [OpAssign, TSampler(_), _]:
-				var v = switch( e1.e ) { case TVar(v) : v; default: throw "assert"; };
-				addValue(e1, tabs);
-				add(" = ");
-				addValue(e2, tabs);
-				propagateSampler(v, e2);
 			default:
 				addValue(e1, tabs);
 				add(" ");
@@ -831,8 +632,6 @@ class HlslOut {
 				ident(v);
 				add(" = ");
 				addValue(init, tabs);
-				if( v.type.match(TSampler(_)) )
-					propagateSampler(v, init);
 			} else {
 				add("/*var*/");
 			}
@@ -880,13 +679,12 @@ class HlslOut {
 			locals.set(v.id, v);
 			switch( it.e ) {
 			case TBinop(OpInterval, e1, e2):
-				var n = varName(v, varNames, allNames);
 				add("[loop] for(");
-				add(n+"=");
+				add(v.name+"=");
 				addValue(e1,tabs);
-				add(";"+n+"<");
+				add(";"+v.name+"<");
 				addValue(e2,tabs);
-				add(";" + n+"++) ");
+				add(";" + v.name+"++) ");
 				addBlock(loop, tabs);
 			default:
 				throw "assert";
@@ -999,13 +797,23 @@ class HlslOut {
 		}
 	}
 
+	function collectGlobals( m : Map<TGlobal,Type>, e : TExpr ) {
+		switch( e.e )  {
+		case TGlobal(g): m.set(g,e.t);
+		case TCall({ e : TGlobal(SetLayout) }, [{ e : TConst(CInt(x)) }, { e : TConst(CInt(y)) }, { e : TConst(CInt(z)) }]):
+			computeLayout = [x,y,z];
+		case TCall({ e : TGlobal(SetLayout) }, [{ e : TConst(CInt(x)) }, { e : TConst(CInt(y)) }]):
+			computeLayout = [x,y,1];
+		case TCall({ e : TGlobal(SetLayout) }, [{ e : TConst(CInt(x)) }]):
+			computeLayout = [x,1,1];
+		default: e.iter(collectGlobals.bind(m));
+		}
+	}
+
 	function initVars( s : ShaderData ) {
 		var index = 0;
-		var location = 0;
 		function declVar(prefix:String, v : TVar ) {
 			add("\t");
-			if( vulkan && isVertex && v.kind == Input )
-				add('[[vk::location(${location++})]] ');
 			if ( Tools.hasQualifier(v, Flat) )
 				add("nointerpolation ");
 			addVar(v);
@@ -1017,10 +825,9 @@ class HlslOut {
 			varAccess.set(v.id, prefix);
 		}
 
-		var collect = new GlobalsCollect();
+		var foundGlobals = new Map();
 		for( f in s.funs )
-			collect.collect(f.expr);
-		computeLayout = collect.computeLayout;
+			collectGlobals(foundGlobals, f.expr);
 
 		var oldAllNames = allNames;
 		allNames = new Map();
@@ -1030,7 +837,7 @@ class HlslOut {
 		for( v in s.vars )
 			if( v.kind == Input || (v.kind == Var && !isVertex) )
 				declVar("_in.", v);
-		for( g in collect.globals ) {
+		for( g in foundGlobals.keys() ) {
 			var sv = getSVName(g);
 			if( sv == null ) continue;
 			add("\t");
@@ -1038,7 +845,7 @@ class HlslOut {
 			case InstanceID, VertexID:
 				add("uint");
 			default:
-				addType(collect.gtypes.get(g.getIndex()));
+				addType(foundGlobals.get(g));
 			}
 			var name = g.getName().split("_").pop();
 			name = name.charAt(0).toLowerCase()+name.substr(1);
@@ -1080,9 +887,7 @@ class HlslOut {
 		var textures = [];
 		var buffers = [];
 		var uavs = [];
-		var push = vulkan && vulkanPushOffset >= 0;
-		var first = true;
-		add(push ? 'struct s_params {\n' : 'cbuffer _params : register(b1) {\n');
+		add('cbuffer _params : register(b1) {\n');
 		for( v in s.vars )
 			if( v.kind == Param ) {
 				switch( v.type ) {
@@ -1102,15 +907,10 @@ class HlslOut {
 					}
 				}
 				add("\t");
-				if( push ) {
-					if( first ) add('[[vk::offset($vulkanPushOffset)]] ');
-					varAccess.set(v.id, "_params.");
-				}
-				first = false;
 				addVar(v);
 				add(";\n");
 			}
-		add(push ? "};\n[[vk::push_constant]] s_params _params;\n\n" : "};\n\n");
+		add("};\n\n");
 
 		var bufRegister = 2;
 		var texRegister = 0;
@@ -1125,7 +925,6 @@ class HlslOut {
 				addVar(b);
 				add(' : register(t${texRegister++});\n');
 			case TArray(TRWTexture(_), SConst(n)):
-				if( vulkan ) add('[[vk::image_format("unknown")]] ');
 				addVar(b);
 				add(' : register(u${uavRegister});\n');
 				uavRegister += n;
@@ -1145,14 +944,7 @@ class HlslOut {
 			case TArray(_,SConst(n)): texRegister += n;
 			default: texRegister++;
 			}
-			var arr = ctx.make(v, []);
-			var slotTable = null;
-			for( i in 1...arr.length )
-				if( arr[i] != arr[0] + i ) {
-					slotTable = { name : "__SamplerSlots_" + v.name, declared : false };
-					break;
-				}
-			samplers.set(v.id, { arr : arr, slotTable : slotTable, offset : 0, index : null });
+			samplers.set(v.id, ctx.make(v, []));
 		}
 
 		if( ctx.count > 0 )
@@ -1234,14 +1026,7 @@ class HlslOut {
 			addVar(v);
 			add(";\n");
 		}
-
-		if( vulkan ) {
-			for( i in 0...bindlessSamplersCount )
-				add(STATIC + "SamplerState " + bindlessSamplerName(i) + ";\n");
-		} else if ( bindlessSamplersCount > 0 ) {
-			add(STATIC);
-			add('SamplerState __BindlessSamplers[$bindlessSamplersCount];\n');
-		}
+		add("\n");
 
 		for( e in exprValues ) {
 			add(e);
@@ -1251,8 +1036,6 @@ class HlslOut {
 
 	public function run( s : ShaderData ) {
 		locals = new Map();
-		bindlessSamplers = new Map();
-		bindlessSamplersCount = 0;
 		decls = [];
 		buf = new StringBuf();
 		exprValues = [];

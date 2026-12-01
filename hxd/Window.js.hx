@@ -32,8 +32,6 @@ class Window {
 	var eventTargets : List<Event -> Void>;
 	var dropTargets : List<DropFileEvent -> Void>;
 
-	public var x(get, never) : Int;
-	public var y(get, never) : Int;
 	public var width(get, never) : Int;
 	public var height(get, never) : Int;
 	public var mouseX(get, never) : Int;
@@ -62,9 +60,6 @@ class Window {
 	var pointerLockTarget : js.html.Element;
 
 	var canvas : js.html.CanvasElement;
-	var customCanvas : Bool;
-	// window of the canvas when the window events were bound
-	var boundWindow : js.html.Window;
 	var element : js.html.EventTarget;
 	var canvasPos : { var width(default, never) : Float; var height(default, never) : Float; var left(default, never) : Float; var top(default, never) : Float; };
 
@@ -73,8 +68,6 @@ class Window {
 
 	var focused : Bool;
 	var observer : Dynamic;
-
-	var lastPointerId : Int;
 
 	/**
 		When enabled, the browser zoom does not affect the canvas.
@@ -95,7 +88,7 @@ class Window {
 	var canLockMouse : Bool = true;
 
 	public function new( ?canvas : js.html.CanvasElement, ?globalEvents ) : Void {
-		customCanvas = canvas != null;
+		var customCanvas = canvas != null;
 		eventTargets = new List();
 		resizeEvents = new List();
 		dropTargets = new List();
@@ -121,11 +114,18 @@ class Window {
 		}
 
 		focused = globalEvents;
-		element = globalEvents ? canvas.ownerDocument.defaultView : canvas;
+		element = globalEvents ? js.Browser.window : canvas;
 		canvasPos = canvas.getBoundingClientRect();
+		// add mousemove on window (track mouse even when outside of component)
+		// unless we're having a custom canvas (prevent leaking the listener)
 		if( customCanvas ) {
 			canvas.addEventListener("mousemove", onMouseMove);
 		}
+
+		else {
+			js.Browser.window.addEventListener("mousemove", onMouseMove);
+		}
+
 
 		element.addEventListener("mousedown", onMouseDown);
 		element.addEventListener("mouseup", onMouseUp);
@@ -139,10 +139,18 @@ class Window {
 		element.addEventListener("keypress", onKeyPress);
 		element.addEventListener("blur", onFocus.bind(false));
 		element.addEventListener("focus", onFocus.bind(true));
-		element.addEventListener("pointerdown", onPointerDown);
-		element.addEventListener("pointerup", onPointerUp);
 
-		bindWindowEvents();
+		if ((js.Browser.window:Dynamic).ResizeObserver != null) {
+			// Modern solution for canvas resize monitoring, supported in most browsers, but not Haxe API.
+			observer = js.Syntax.construct("ResizeObserver", function(e) {
+				checkResize();
+			});
+			observer.observe(canvas);
+		}
+
+		js.Browser.window.addEventListener("resize", checkResize);
+
+		js.Browser.document.addEventListener("pointerlockchange", onPointerLockChange);
 
 		canvas.addEventListener("contextmenu", function(e){
 			e.stopPropagation();
@@ -183,54 +191,14 @@ class Window {
 		}
 	}
 
-	function bindWindowEvents() {
-		boundWindow = canvas.ownerDocument.defaultView;
-
-		// add mousemove on window (track mouse even when outside of component)
-		// unless we're having a custom canvas (prevent leaking the listener)
-		if( !customCanvas )
-			boundWindow.addEventListener("mousemove", onMouseMove);
-
-		if ((boundWindow:Dynamic).ResizeObserver != null) {
-			// Modern solution for canvas resize monitoring, supported in most browsers, but not Haxe API.
-			observer = js.Syntax.construct((boundWindow:Dynamic).ResizeObserver, function(e) {
-				checkResize();
-			});
-			observer.observe(canvas);
-		}
-
-		boundWindow.addEventListener("resize", checkResize);
-		boundWindow.document.addEventListener("pointerlockchange", onPointerLockChange);
-	}
-
-	function unbindWindowEvents() {
-		boundWindow.removeEventListener("resize", checkResize);
-		boundWindow.removeEventListener("mousemove", onMouseMove);
-		boundWindow.document.removeEventListener("pointerlockchange", onPointerLockChange);
-		if (observer != null) {
-			observer.disconnect();
-			observer = null;
-		}
-	}
-
-	/**
-		Binds the window events to the current window of the canvas, after it moved to another document.
-	**/
-	function checkCanvasWindow() {
-		var win = canvas.ownerDocument.defaultView;
-		if( win == boundWindow || win == null )
-			return;
-		unbindWindowEvents();
-		bindWindowEvents();
-		checkResize();
-	}
-
 	public function dispose() {
 		if( inst == this ) inst = null;
-		unbindWindowEvents();
-	}
-
-	public function setIcon(icon: hxd.BitmapData) : Void {
+		if ((js.Browser.window:Dynamic).ResizeObserver != null) {
+			if (observer != null) {
+				observer.disconnect();
+				observer = null;
+			}
+		}
 	}
 
 	public dynamic function onClose() : Bool {
@@ -278,10 +246,6 @@ class Window {
 	public function resize( width : Int, height : Int ) : Void {
 	}
 
-	public function setPosition(x: Int, y: Int) {
-	}
-
-
 	public function addDragAndDropTarget( f : ( event : DropFileEvent ) -> Void ) : Void {
 		if( dropTargets.length == 0 ) {
 			var element = canvas; // Probably should adhere to `globalEvents`?
@@ -318,7 +282,7 @@ class Window {
 
 	@:deprecated("Use the displayMode property instead")
 	public function setFullScreen( v : Bool ) : Void {
-		var doc = canvas.ownerDocument;
+		var doc = js.Browser.document;
 		var elt : Dynamic = doc.documentElement;
 		if( (doc.fullscreenElement == elt) == v )
 			return;
@@ -336,20 +300,6 @@ class Window {
 		if (emitEvent) event(new hxd.Event(EMove, x, y));
 	}
 
-	public function captureMouseEvents(enable: Bool) : Void {
-		if (lastPointerId < 0)
-			return;
-		if (enable) {
-			try {
-				canvas.setPointerCapture(lastPointerId);
-			} catch(e) {};
-		} else {
-			try {
-				canvas.releasePointerCapture(lastPointerId);
-			} catch(e) {};
-		}
-	}
-
 	public function setCurrent() {
 		inst = this;
 	}
@@ -361,15 +311,7 @@ class Window {
 	}
 
 	function getPixelRatio() {
-		return useScreenPixels ? Math.min(boundWindow.devicePixelRatio, maxPixelRatio) : 1;
-	}
-
-	function get_x() : Int {
-		return Math.round(canvasPos.left);
-	}
-
-	function get_y() : Int {
-		return Math.round(canvasPos.top);
+		return useScreenPixels ? Math.min(js.Browser.window.devicePixelRatio, maxPixelRatio) : 1;
 	}
 
 	function get_width() {
@@ -415,15 +357,9 @@ class Window {
 		if ( v == Absolute ) {
 			if ( target.ownerDocument.pointerLockElement == target ) target.ownerDocument.exitPointerLock();
 		} else if ( canLockMouse ) {
-			if ( target.ownerDocument.pointerLockElement != target ) requestPointerLock(target);
+			if ( target.ownerDocument.pointerLockElement != target ) target.requestPointerLock();
 		}
 		return mouseMode = v;
-	}
-
-	function requestPointerLock( target : js.html.Element ) {
-		// Chromium returns a Promise that rejects when locking is refused (e.g. relocking too soon after an exit)
-		var p : js.lib.Promise<Dynamic> = (cast target).requestPointerLock();
-		if ( p != null ) p.catchError(e -> if ( e?.name != "NotAllowedError" ) js.Browser.console.warn(e));
 	}
 
 	function get_vsync() : Bool return true;
@@ -449,7 +385,7 @@ class Window {
 		} else {
 			// If we attempted to enter locked mode when browser didn't let us - try to enter locked mode on user click.
 			if ( pointerLockTarget.ownerDocument.pointerLockElement != pointerLockTarget ) {
-				requestPointerLock(pointerLockTarget);
+				pointerLockTarget.requestPointerLock();
 				if (discardMouseCaptureEvent) {
 					// Avoid stray ERelease due to discarded EPush event.
 					discardMouseUp = e.button;
@@ -607,18 +543,10 @@ class Window {
 		focused = b;
 	}
 
-	function onPointerDown(e:js.html.PointerEvent) {
-		lastPointerId = e.pointerId;
-	}
-
-	function onPointerUp(e:js.html.PointerEvent) {
-		lastPointerId = -1;
-	}
-
 	function get_isFocused() : Bool return focused;
 
 	function get_displayMode() : DisplayMode {
-		var doc = canvas.ownerDocument;
+		var doc = js.Browser.document;
 		if ( doc.fullscreenElement != null) {
 			return Borderless;
 		}
@@ -629,7 +557,7 @@ class Window {
 	function set_displayMode( m : DisplayMode ) : DisplayMode {
 		if( !js.Browser.supported )
 			return m;
-		var doc = canvas.ownerDocument;
+		var doc = js.Browser.document;
 		var elt : Dynamic = doc.documentElement;
 		var fullscreen = m != Windowed;
 		if( (doc.fullscreenElement == elt) == fullscreen )
@@ -643,9 +571,9 @@ class Window {
 	}
 
 	function get_title() : String {
-		return canvas.ownerDocument.title;
+		return js.Browser.document.title;
 	}
 	function set_title( t : String ) : String {
-		return canvas.ownerDocument.title = t;
+		return js.Browser.document.title = t;
 	}
 }

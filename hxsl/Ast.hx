@@ -35,9 +35,6 @@ enum Type {
 	TArray( t : Type, size : SizeDecl );
 	TBuffer( t : Type, size : SizeDecl, kind : BufferKind );
 	TChannel( size : Int );
-	TTextureHandle;
-	TBufferHandle;
-	TEnum( path : String );
 }
 
 enum VecType {
@@ -106,8 +103,6 @@ enum VarQualifier {
 	Sampler( name : String );
 	Final;
 	Flat;
-	NoVar;
-	Enum( path : String, constructors : Array<String> );
 }
 
 enum Prec {
@@ -189,33 +184,13 @@ enum TExprDef {
 	TSyntax(target : String, code : String, args : Array<SyntaxArg> ); // target = "code" should be treated as "insert regardless of target"
 }
 
-@:structInit
-@:publicFields
-class TVar {
+typedef TVar = {
 	var id : Int;
 	var name : String;
 	var type : Type;
 	var kind : VarKind;
 	@:optional var parent : TVar;
 	@:optional var qualifiers : Null<Array<VarQualifier>>;
-
-	#if heaps_compact_mem
-	/**
-		Clone but keep the same id, useful when v is inside a read-only memory.
-	**/
-	public function clone() : TVar {
-		var v = this;
-		var v2 : TVar = {
-			id : v.id,
-			name : v.name,
-			type : v.type,
-			kind : v.kind,
-			parent : v.parent?.clone(),
-			qualifiers : v.qualifiers?.copy(),
-		}
-		return v2;
-	}
-	#end
 }
 
 typedef TFunction = {
@@ -320,9 +295,6 @@ enum TGlobal {
 	// gl globals
 	FragCoord;
 	FrontFacing;
-	// dx12 barycentrics
-	Barycentrics;
-	VertexAt;
 	// bit casting
 	FloatBitsToInt;
 	FloatBitsToUint;
@@ -344,14 +316,6 @@ enum TGlobal {
 	UnpackUnorm4x8;
 	Transpose;
 	TexelLod;
-	ResolveSampler;
-	ResolveBuffer;
-	FindLSB;
-	FindMSB;
-	AtomicAnd;
-	AtomicOr;
-	BitCount;
-	ToUInt;
 }
 
 enum SyntaxArgAccess {
@@ -372,12 +336,7 @@ enum Component {
 	W;
 }
 
-@:structInit
-class TExpr {
-	public var e : TExprDef;
-	public var t : Type;
-	public var p : Position;
-}
+typedef TExpr = { e : TExprDef, t : Type, p : Position }
 
 typedef ShaderData = {
 	var name : String;
@@ -388,9 +347,6 @@ typedef ShaderData = {
 class Tools {
 
 	static var UID = 0;
-	#if heaps_mt_hxsl_cache
-	static var uidMutex = new sys.thread.Mutex();
-	#end
 
 	public static var SWIZ = Component.createAll();
 	public static var MAX_CHANNELS_BITS = 3;
@@ -402,14 +358,7 @@ class Tools {
 		#if macro
 		return --UID;
 		#else
-		#if heaps_mt_hxsl_cache
-		uidMutex.acquire();
-		#end
-		var id = ++UID;
-		#if heaps_mt_hxsl_cache
-		uidMutex.release();
-		#end
-		return id;
+		return ++UID;
 		#end
 	}
 
@@ -455,21 +404,10 @@ class Tools {
 		return null;
 	}
 
-	public static function getEnum( v : TVar ) {
-		if( v.qualifiers == null )
-			return null;
-		for( q in v.qualifiers )
-			switch( q ) {
-			case Enum(path, constructors): return { path : path, constructors : constructors };
-			default:
-			}
-		return null;
-	}
-
 	public static function getConstBits( v : TVar ) {
 		switch( v.type ) {
 		case TBool:
-			if( isConst(v) ) return 1;
+			return 1;
 		case TInt:
 			for( q in v.qualifiers )
 				switch( q ) {
@@ -502,14 +440,6 @@ class Tools {
 				default:
 				}
 		return false;
-	}
-
-	public static function isFinalConst( v : TVar ) {
-		return v.kind.match(Local) && v.type.match(TInt | TFloat | TBool) && hasQualifier(v, Final);
-	}
-
-	public static function isFinalInt( v : TVar ) {
-		return isFinalConst(v) && v.type.match(TInt);
 	}
 
 	public static function isStruct( v : TVar ) {
@@ -547,15 +477,15 @@ class Tools {
 		}
 	}
 
-	public static function toString( t : Type ) : String {
+	public static function toString( t : Type ) {
 		return switch( t ) {
 		case TVec(size, t):
 			var prefix = switch( t ) {
 			case VFloat: "";
-			case VInt: "I";
-			case VBool: "B";
+			case VInt: "i";
+			case VBool: "b";
 			}
-			prefix + "Vec" + size;
+			prefix + "vec" + size;
 		case TStruct(vl):"{" + [for( v in vl ) v.name + " : " + toString(v.type)].join(",") + "}";
 		case TArray(t, s): toString(t) + "[" + (switch( s ) { case SConst(i): "" + i; case SVar(v): v.name; } ) + "]";
 		case TBuffer(t, s, k):
@@ -569,7 +499,6 @@ class Tools {
 			};
 			prefix+" "+toString(t) + "[" + (switch( s ) { case SConst(i): "" + i; case SVar(v): v.name; } ) + "]";
 		case TBytes(n): "Bytes" + n;
-		case TEnum(path): path;
 		case TSampler(dim, arr):
 			"Sampler"+dim.getName().substr(1)+(arr ? "Array":"");
 		case TRWTexture(dim, arr,dims):
@@ -615,7 +544,7 @@ class Tools {
 			return true;
 		case TCall(e, pl):
 			switch( e.e ) {
-			case TGlobal( ImageStore | AtomicAdd | AtomicAnd | AtomicOr | GroupMemoryBarrier | ResolveSampler | ResolveBuffer ):
+			case TGlobal( ImageStore | AtomicAdd | GroupMemoryBarrier ):
 				return true;
 			case TGlobal(g):
 			default:
@@ -673,7 +602,7 @@ class Tools {
 		}
 	}
 
-	public static inline function map( e : TExpr, f : TExpr -> TExpr ) : TExpr {
+	public static function map( e : TExpr, f : TExpr -> TExpr ) : TExpr {
 		var ed = switch( e.e ) {
 		case TParenthesis(e): TParenthesis(f(e));
 		case TBlock(el): TBlock([for( e in el ) f(e)]);
@@ -700,7 +629,7 @@ class Tools {
 	public static function size( t : Type ) {
 		return switch( t ) {
 		case TVoid: 0;
-		case TFloat, TInt, TEnum(_): 1;
+		case TFloat, TInt: 1;
 		case TVec(n, _), TChannel(n): n;
 		case TStruct(vl):
 			var s = 0;
@@ -711,12 +640,9 @@ class Tools {
 		case TMat4: 16;
 		case TMat3x4: 12;
 		case TBytes(s): s;
-		case TBool: 1;
-		case TString, TSampler(_), TRWTexture(_), TFun(_): 0;
+		case TBool, TString, TSampler(_), TRWTexture(_), TFun(_): 0;
 		case TArray(t, SConst(v)), TBuffer(t, SConst(v),_): size(t) * v;
 		case TArray(_, SVar(_)), TBuffer(_): 0;
-		case TTextureHandle: 2;
-		case TBufferHandle: 1;
 		}
 	}
 

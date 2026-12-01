@@ -892,8 +892,7 @@ class Object #if (domkit && !domkit_heaps) implements domkit.Model<h2d.Object> #
 			return;
 		}
 
-		var targetFmt = @:privateAccess ctx.curTarget?.format;
-		var t = ctx.textures.allocTarget("filterTemp", width, height, false, targetFmt);
+		var t = ctx.textures.allocTarget("filterTemp", width, height, false);
 		ctx.pushTarget(t, xMin, yMin, width, height);
 		ctx.engine.clear(0);
 

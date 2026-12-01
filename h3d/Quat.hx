@@ -83,11 +83,7 @@ class Quat {
 	}
 
 	public function initDirection( dir : Vector, ?up : Vector ) {
-		if(dir.lengthSq() < Math.EPSILON2){
-			identity();
-			return;
-		}
-	
+		// inlined version of initRotationMatrix(Matrix.lookAtX(dir))
 		var ax = dir.clone().normalized();
 		var ay = new Vector(-ax.y, ax.x, 0);
 		if( up != null )

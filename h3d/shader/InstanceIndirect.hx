@@ -10,11 +10,7 @@ class InstanceIndirectBase extends hxsl.Shader {
 		@const var ENABLE_COUNT_BUFFER : Bool;
 		@param var countBuffer : RWBuffer<Int>;
 		@param var commandBuffer : RWBuffer<Int>;
-		@param var instanceData : StorageBuffer<Vec4>;
-		@param var instanceStride : Int;
-		@param var modelViewPos : Int;
-
-		@:import h3d.shader.BufferUtils;
+		@param var instanceData : StoragePartialBuffer<{ modelView : Mat4 }>;
 		@param var instanceCount : Int;
 
 		// x : indexCount, y : indexStart, z : minScreenRatio, w : materialIndex
@@ -27,7 +23,6 @@ class InstanceIndirectBase extends hxsl.Shader {
 
 		@const var ENABLE_DISTANCE_CLIPPING : Bool;
 		@param var maxDistance : Float = -1;
-		@param var meshLodScale : Float = 1.0;
 
 		var modelView : Mat4;
 		var invocID : Int;
@@ -36,14 +31,10 @@ class InstanceIndirectBase extends hxsl.Shader {
 				setLayout(64, 1, 1);
 				invocID = computeVar.workGroup.x * 64 + computeVar.localInvocationIndex;
 			}
-			modelView = getMat4(instanceData, invocID * instanceStride + modelViewPos);
+			modelView = instanceData[invocID].modelView;
 		}
 
 		function init() {}
-
-		function getCenter() : Vec3 {
-			return vec3(0.0);
-		}
 
 		function getRadius() : Float {
 			return 0.0;
@@ -110,7 +101,7 @@ class InstanceIndirectBase extends hxsl.Shader {
 		function computeScreenRatio( distToCam : Float, radius : Float ) : Float {
 			var screenMultiple = max(0.5 * camera.proj[0][0], 0.5 * camera.proj[1][1]);
 			var screenRadius = screenMultiple * radius / max(1.0, distToCam);
-			return 2.0 * screenRadius * meshLodScale;
+			return 2.0 * screenRadius;
 		}
 
 		function selectLod( screenRatio : Float ) : Int {
@@ -132,8 +123,7 @@ class InstanceIndirectBase extends hxsl.Shader {
 			if ( invocID < instanceCount ) {
 				init();
 
-				var localCenter = vec4(getCenter(), 1.0);
-				var pos = vec3(dot(modelView[0], localCenter), dot(modelView[1], localCenter), dot(modelView[2], localCenter));
+				var pos = vec3(modelView[0].w, modelView[1].w, modelView[2].w);
 				var scale = vec3(
 					length(vec3(modelView[0].x,modelView[1].x,modelView[2].x)),
 					length(vec3(modelView[0].y,modelView[1].y,modelView[2].y)),
@@ -186,21 +176,16 @@ class SubPartInstanceIndirect extends InstanceIndirectBase {
 	static var SRC = {
 		// n : subMesh index
 		@param var instancesInfos: StorageBuffer<Int>;
-		// 2 elements => 0 : boundingSphere (center, radius), 1 : x : lodCount, y : subPartsStart, z : subPartsCount
+		// x : radius, y : lodCount, z : subPartsStart, w : subPartsCount
 		@param var subMeshesInfos : StorageBuffer<Vec4>;
 
 		@const(32) var MATERIAL_COUNT : Int = 1;
 		@param var materialCommandStart : Array<Vec4, MATERIAL_COUNT>;
 
-		var center : Vec3;
 		var radius : Float;
 		var lodCount : Int;
 		var subPartsStart : Int;
 		var subPartsCount : Int;
-
-		function getCenter() : Vec3 {
-			return center;
-		}
 
 		function getRadius() : Float {
 			return radius;
@@ -225,38 +210,29 @@ class SubPartInstanceIndirect extends InstanceIndirectBase {
 		function init() {
 			var instanceID = invocID;
 			var subMeshIndex = instancesInfos[instanceID];
-			var boundingSphere = subMeshesInfos[subMeshIndex * 2];
-			var subMeshInfos = subMeshesInfos[subMeshIndex * 2 + 1];
-			center = boundingSphere.xyz;
-			radius = boundingSphere.w;
-			lodCount = int(subMeshInfos.x);
-			subPartsStart = int(subMeshInfos.y);
-			subPartsCount = int(subMeshInfos.z);
+			var subMeshInfos = subMeshesInfos[subMeshIndex];
+			radius = subMeshInfos.x;
+			lodCount = int(subMeshInfos.y);
+			subPartsStart = int(subMeshInfos.z);
+			subPartsCount = int(subMeshInfos.w);
 		}
 	}
 }
 
 class InstanceIndirect extends InstanceIndirectBase {
 	static var SRC = {
-		@param var center : Vec3;
 		@param var radius : Float;
 		@param var lodCount : Int = 1;
 		@param var subPartsCount : Int;
 
-		var fetchedCenter : Vec3;
 		var fetchedRadius : Float;
 		var fetchedLodCount : Int;
 		var fetchedSubPartsCount : Int;
 
 		function init() {
-			fetchedCenter = center;
 			fetchedRadius = radius;
 			fetchedLodCount = lodCount;
 			fetchedSubPartsCount = subPartsCount;
-		}
-
-		function getCenter() : Vec3 {
-			return fetchedCenter;
 		}
 
 		function getRadius() : Float {

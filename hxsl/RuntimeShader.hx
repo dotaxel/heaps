@@ -61,11 +61,6 @@ class RuntimeShaderData {
 	public var texturesCount : Int;
 	public var buffers : AllocParam;
 	public var bufferCount : Int;
-	public var globalsTexHandleCount : Int;
-	public var globalsBufHandleCount : Int;
-	public var paramsTexHandleCount : Int;
-	public var paramsBufHandleCount : Int;
-	public var hasBindless : Bool;
 	public function new() {
 	}
 }
@@ -83,10 +78,6 @@ class ShaderInstanceDesc {
 class RuntimeShader {
 
 	static var UID = 0;
-	#if heaps_mt_hxsl_cache
-	static var uidMutex = new sys.thread.Mutex();
-	#end
-
 	public var id : Int;
 	public var vertex : RuntimeShaderData;
 	public var fragment : RuntimeShaderData;
@@ -103,20 +94,9 @@ class RuntimeShader {
 	public var signature : String;
 	public var mode : LinkMode;
 	public var spec : { instances : Array<ShaderInstanceDesc>, signature : String };
-	@:allow(h3d.Engine) var failed : String;
 
 	public function new() {
-		#if heaps_mt_hxsl_cache
-		uidMutex.acquire();
-		#end
 		id = UID++;
-		#if heaps_mt_hxsl_cache
-		uidMutex.release();
-		#end
-	}
-
-	public inline function hasBindless() : Bool {
-		return vertex.hasBindless || (fragment != null && fragment.hasBindless);
 	}
 
 	public inline function hasGlobal( gid : Int ) {
@@ -125,36 +105,6 @@ class RuntimeShader {
 
 	public function getShaders() {
 		return mode == Compute ? [compute] : [vertex, fragment];
-	}
-
-	public function releaseData() {
-		inline function release( s : RuntimeShaderData ) {
-			// vars and code are kept: the driver needs them to recompile the shader after a context loss
-			if( s != null && (s.data.funs == null || s.data.funs.length > 0) )
-				s.data = SharedShader.compactMem({ name : s.data.name, vars : s.data.vars, funs : [] });
-		}
-		release(vertex);
-		release(fragment);
-	}
-
-	public function getInputFormat( instance=false ) {
-		var format : Array<hxd.BufferFormat.BufferInput> = [];
-		for( v in vertex.data.vars )
-			switch( v.kind ) {
-			case Input:
-				var isInst = false;
-				if( v.qualifiers != null ) {
-					for( q in v.qualifiers )
-						if( q.match(PerInstance(_)) ) {
-							isInst = true;
-							break;
-						}
-				}
-				if( isInst == instance )
-					format.push({ name : v.name, type : hxd.BufferFormat.InputFormat.fromHXSL(v.type) });
-			default:
-			}
-		return hxd.BufferFormat.make(format);
 	}
 
 }

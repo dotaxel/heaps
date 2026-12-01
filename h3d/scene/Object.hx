@@ -722,7 +722,7 @@ class Object {
 	}
 
 	function set_follow(v) {
-		if( follow != v ) posChanged = true;
+		posChanged = true;
 		return follow = v;
 	}
 
@@ -899,38 +899,38 @@ class Object {
 	}
 
 	inline function set_x(v) {
-		if( x != v ) posChanged = true;
 		x = v;
+		posChanged = true;
 		return v;
 	}
 
 	inline function set_y(v) {
-		if( y != v ) posChanged = true;
 		y = v;
+		posChanged = true;
 		return v;
 	}
 
 	inline function set_z(v) {
-		if( z != v ) posChanged = true;
 		z = v;
+		posChanged = true;
 		return v;
 	}
 
 	inline function set_scaleX(v) {
-		if( scaleX != v ) posChanged = true;
 		scaleX = v;
+		posChanged = true;
 		return v;
 	}
 
 	inline function set_scaleY(v) {
-		if( scaleY != v ) posChanged = true;
 		scaleY = v;
+		posChanged = true;
 		return v;
 	}
 
 	inline function set_scaleZ(v) {
-		if( scaleZ != v ) posChanged = true;
 		scaleZ = v;
+		posChanged = true;
 		return v;
 	}
 
@@ -954,6 +954,7 @@ class Object {
 		this.x = x;
 		this.y = y;
 		this.z = z;
+		posChanged = true;
 	}
 
 	/**
@@ -968,11 +969,9 @@ class Object {
 		this.scaleX = s.x;
 		this.scaleY = s.y;
 		this.scaleZ = s.z;
-		if( hxd.Math.abs(s.x) > hxd.Math.EPSILON && hxd.Math.abs(s.y) > hxd.Math.EPSILON && hxd.Math.abs(s.z) > hxd.Math.EPSILON ) {
-			tmpMat.load(mat);
-			tmpMat.prependScale(1.0 / s.x, 1.0 / s.y, 1.0 / s.z);
-			qRot.initRotateMatrix(tmpMat);
-		}
+		tmpMat.load(mat);
+		tmpMat.prependScale(1.0 / s.x, 1.0 / s.y, 1.0 / s.z);
+		qRot.initRotateMatrix(tmpMat);
 		posChanged = true;
 	}
 

@@ -1,8 +1,6 @@
 package hxsl;
 using hxsl.Ast;
 
-typedef ShaderParamBuffer = #if hl hl.BytesAccess<hl.F32> #else h3d.shader.Buffers.ShaderBufferData #end;
-
 @:autoBuild(hxsl.Macros.buildShader())
 class Shader {
 
@@ -16,28 +14,19 @@ class Shader {
 		initialize();
 	}
 
-	static inline function getClassShader( cl : Dynamic ) : SharedShader {
-		#if js
-		// ES6 classes inherit static fields : only use the shader built for this class
-		return js.lib.Object.prototype.hasOwnProperty.call(cl, "_SHADER") ? cl._SHADER : null;
-		#else
-		return cl._SHADER;
-		#end
-	}
-
 	function initialize() {
 		constModified = true;
 		if( shader != null )
 			return;
 		var cl : Dynamic = std.Type.getClass(this);
-		shader = getClassShader(cl);
+		shader = cl._SHADER;
 		if( shader == null ) {
 			var curClass : Dynamic = cl;
 			while( curClass != null && curClass.SRC == null )
 				curClass = std.Type.getSuperClass(curClass);
 			if( curClass == null )
 				throw std.Type.getClassName(cl) + " has no shader source";
-			shader = getClassShader(curClass);
+			shader = curClass._SHADER;
 			if( shader == null ) {
 				shader = new SharedShader(curClass.SRC,curClass._MODULE);
 				curClass._SHADER = shader;
@@ -68,10 +57,6 @@ class Shader {
 
 	public function setParamIndexFloatValue( index : Int, val : Float ) {
 		throw "assert"; // will be subclassed in sub shaders
-	}
-
-	public function writeParam( index : Int, type : hxsl.Ast.Type, out : ShaderParamBuffer, pos : Int ) {
-		h3d.impl.RenderContext.fillRec(getParamValue(index), type, out, pos);
 	}
 
 	public function updateConstants( globals : Globals ) {

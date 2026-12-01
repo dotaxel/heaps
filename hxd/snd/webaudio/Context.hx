@@ -69,7 +69,7 @@ class Context {
 		}
 	}
 
-	static function resumeContext(_:js.html.Event) {
+	static function resumeContext(_) {
 		if ( suspended ) {
 			if ( ctx != null ) ctx.resume();
 

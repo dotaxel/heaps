@@ -1,12 +1,12 @@
 package h3d.prim;
 
 typedef HideProps = {
-	var animations : haxe.DynamicAccess<{ events : Array<h3d.anim.Animation.Event> }>;
+	var animations : haxe.DynamicAccess<{ events : Array<{ frame : Int, data : String }> }>;
 }
 
 class ModelCache {
 
-	var models : Map<String, { lib : hxd.fmt.hmd.Library, props : HideProps, col : Array<h3d.col.TransformCollider>, textures : Map<String, h3d.mat.Texture>, lastTime : Float }>;
+	var models : Map<String, { lib : hxd.fmt.hmd.Library, props : HideProps, col : Array<h3d.col.TransformCollider>, lastTime : Float }>;
 	var textures : Map<String, h3d.mat.Texture>;
 	var anims : Map<String, h3d.anim.Animation>;
 
@@ -17,11 +17,8 @@ class ModelCache {
 	}
 
 	public function dispose() {
-		for( m in models ) {
+		for( m in models )
 			m.lib.dispose();
-			for( t in m.textures )
-				t.dispose();
-		}
 		for( t in textures )
 			t.dispose();
 		anims = new Map();
@@ -37,44 +34,29 @@ class ModelCache {
 		var path = res.entry.path;
 		var m = models.get(path);
 		if( m == null ) {
-			function onChange() {
-				// Clear this anim cache so the anim and it's props are reloaded the next time they are requested
-				var old = models.get(path);
-				if( old != null )
-					for( t in old.textures )
-						t.dispose();
-				models.remove(path);
-				for( k in [for( k in anims.keys() ) k] )
-					if( k == path || StringTools.startsWith(k, path + ":") )
-						anims.remove(k);
-				onModelChanged(res, m.lib);
-			}
 			var props = try {
 				var parts = path.split(".");
 				parts.pop();
 				parts.push("props");
 				var propsRes = hxd.res.Loader.currentInstance.load(parts.join("."));
-				propsRes.watch(onChange);
+				propsRes.watch(() -> {
+					// Clear this anim cache so the anim and it's props are reloaded the next time they are requested
+					models.remove(path);
+					anims.remove(path);
+				});
 				haxe.Json.parse(propsRes.toText());
 			} catch( e : hxd.res.NotFound )
 				null;
-			m = { lib : res.toHmd(), props : props, col : null, textures : new Map(), lastTime : 0. };
+			m = { lib : res.toHmd(), props : props, col : null, lastTime : 0. };
 			models.set(path, m);
-			res.watch(onChange);
 		}
 		m.lastTime = haxe.Timer.stamp();
 		return m;
 	}
 
-	public dynamic function onModelChanged( res : hxd.res.Model, prevLib : hxd.fmt.hmd.Library ) { }
-
 	public function loadModel( res : hxd.res.Model ) : h3d.scene.Object {
 		var m = loadLibraryData(res);
-		var cache = m.textures;
-		return m.lib.makeObject(function(texturePath) {
-			var t = cache.get(texturePath);
-			return t != null ? t : loadTexture(res, texturePath);
-		});
+		return m.lib.makeObject(texturePath -> loadTexture(res, texturePath));
 	}
 
 	public function loadCollider( res : hxd.res.Model ) {
@@ -102,9 +84,11 @@ class ModelCache {
 		return m.col;
 	}
 
-	public function loadTexture( model : hxd.res.Model, texturePath : String, async = false ) : h3d.mat.Texture {
-		var cache = model == null ? textures : loadLibraryData(model).textures;
-		var t = cache.get(texturePath);
+	public function loadTexture( model : hxd.res.Model, texturePath, async = false ) : h3d.mat.Texture {
+		var fullPath = texturePath;
+		if(model != null)
+			fullPath = model.entry.path + "@" + fullPath;
+		var t = textures.get(fullPath);
 		if( t != null )
 			return t;
 		var tres;
@@ -131,13 +115,13 @@ class ModelCache {
 				tres = hxd.res.Loader.currentInstance.load(path);
 			} catch( e : hxd.res.NotFound ) {
 				// force good path error
-				throw error + (model != null ? " fullpath : " + model.entry.path + "@" + texturePath : "");
+				throw error + (model != null ? " fullpath : " + fullPath : "");
 			}
 		}
 		var img = tres.toImage();
 		img.enableAsyncLoading = async;
 		t = img.toTexture();
-		cache.set(texturePath, t);
+		textures.set(fullPath, t);
 		return t;
 	}
 
@@ -152,15 +136,20 @@ class ModelCache {
 		return a;
 	}
 
-	function initAnimation(res : hxd.res.Model, name : String, ?forModel : hxd.res.Model) {
+	function setAnimationProps( a : h3d.anim.Animation, resName : String, props : HideProps ) {
+		if( props == null || props.animations == null ) return;
+		var n = props.animations.get(resName);
+		if( n != null && n.events != null )
+			a.setEvents(n.events);
+	}
+
+	function initAnimation( res : hxd.res.Model, name : String, ?forModel : hxd.res.Model ) {
 		var m = loadLibraryData(res);
 		var a = m.lib.loadAnimation(name);
-		if (m.props != null)
-			a.loadProps(m.props);
-		if (forModel != null) {
+		setAnimationProps(a, res.name, m.props);
+		if( forModel != null ) {
 			var m = loadLibraryData(forModel);
-			if (m.props != null)
-				a.loadProps(m.props);
+			setAnimationProps(a, res.name, m.props);
 		}
 		return a;
 	}
@@ -172,17 +161,14 @@ class ModelCache {
 			if( m.lastTime < lastT ) {
 				var usedPrim = false;
 				for( p in @:privateAccess m.lib.cachedPrimitives )
-					if( p != null && p.refCount > 1 ) {
+					if( p.refCount > 1 ) {
 						usedPrim = true;
 						break;
 					}
 				if( usedPrim )
 					m.lastTime = now;
 				else {
-					m.lib.resource.watch(null);
 					models.remove(m.lib.resource.entry.path);
-					for( t in m.textures )
-						t.dispose();
 					m.lib.dispose();
 				}
 			}

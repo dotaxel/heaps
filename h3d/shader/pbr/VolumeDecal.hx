@@ -33,10 +33,9 @@ class BaseDecal extends hxsl.Shader {
 		var projectedPosition : Vec4;
 		var pixelColor : Vec4;
 		var fadeFactor : Float;
-		var modelView : Mat4;
 
 		function normalFade(worldNormal: Vec3) {
-			var z = normalize(vec3(0,0,1) * modelView.mat3());
+			var z = normalize(vec3(0,0,1) * global.modelView.mat3());
 			var angle = 1 - abs(acos(z.dot(worldNormal)) / PI);
 			var f = saturate((angle - normalFadeStart) / (normalFadeEnd - normalFadeStart));
 			fadeFactor *= f;
@@ -81,11 +80,10 @@ class DecalOverlay extends BaseDecal {
 
 		@param var colorTexture : Sampler2D;
 
-		var modelViewInverse : Mat4;
 
 		function __init__fragment() {
 			{
-				var matrix = camera.inverseViewProj * modelViewInverse;
+				var matrix = camera.inverseViewProj * global.modelViewInverse;
 				var screenPos = projectedPosition.xy / projectedPosition.w;
 				var depth = depthMap.get(screenToUv(screenPos));
 				var ruv = vec4( screenPos, depth, 1 );
@@ -141,7 +139,6 @@ class DecalPBR extends BaseDecal {
 		@const var CENTERED : Bool;
 		@const var USE_ALBEDO : Bool;
 		@const var USE_NORMAL : Bool;
-		@const var SURFACE_NORMAL : Bool = true;
 
 		@param var albedoStrength : Float;
 		@param var normalStrength : Float;
@@ -154,16 +151,15 @@ class DecalPBR extends BaseDecal {
 		@param var albedoTexture : Sampler2D;
 		@param var normalTexture : Sampler2D;
 
-		var modelViewInverse : Mat4;
 
 		function __init__vertex() {
-			transformedNormal = (normal * modelView.mat3()).normalize();
-			transformedTangent = vec4((tangent * modelView.mat3()).normalize(),1.);
+			transformedNormal = (normal * global.modelView.mat3()).normalize();
+			transformedTangent = vec4((tangent * global.modelView.mat3()).normalize(),1.);
 		}
 
 		function __init__fragment() {
 			{
-				var matrix = camera.inverseViewProj * modelViewInverse;
+				var matrix = camera.inverseViewProj * global.modelViewInverse;
 				var screenPos = projectedPosition.xy / projectedPosition.w;
 
 				var depth = depthMap.get(screenToUv(screenPos));
@@ -194,20 +190,16 @@ class DecalPBR extends BaseDecal {
 			}
 
 			var worldNormal = vec3(0);
-			if( USE_NORMAL_FADE || (USE_NORMAL && SURFACE_NORMAL) )
+			if(USE_NORMAL || USE_NORMAL_FADE)
 				worldNormal = getWorldNormal();
 
 			if( USE_NORMAL ) {
-				var m = modelView.mat3();
-				var n = (vec3(0,0,1) * m).normalize();
-				var tanX = (vec3(1,0,0) * m).normalize();
-				var tanY = (vec3(0,1,0) * m).normalize();
-				if( SURFACE_NORMAL ) {
-					n = worldNormal;
-					tanX = (tanX - n * n.dot(tanX)).normalize();
-					tanY = n.cross(tanX);
-				}
-				var nf = unpackNormal(normalTexture.get(calculatedUV));
+				var worldTangent = cross(worldNormal, vec3(0,1,0));
+				var normal = normalTexture.get(calculatedUV).rgba;
+				var n = worldNormal;
+				var nf = unpackNormal(normal);
+				var tanX = worldTangent.xyz.normalize();
+				var tanY = n.cross(tanX) * -1;
 				transformedNormal = (nf.x * tanX + nf.y * tanY + nf.z * n).normalize();
 			}
 

@@ -63,7 +63,7 @@ class BytesFileSystem implements FileSystem {
 	function new() {
 	}
 
-	public function getRoot() : FileEntry {
+	public function getRoot() {
 		throw "Not implemented";
 		return null;
 	}
