@@ -106,7 +106,35 @@ class Eval {
 		return false;
 	}
 
+	function checkArraySize( t : Type, e : TExpr ) {
+		switch( [t, e.e] ) {
+		case [TArray(_, SConst(size)), TArrayDecl(el)] if( el.length != size ):
+			Error.t("Array of " + size + " elements expected, got " + el.length, e.p);
+		default:
+		}
+	}
+
+	function evalFinalConsts( s : ShaderData ) {
+		for( f in s.funs ) {
+			if( f.kind != Init ) continue;
+			var el = switch( f.expr.e ) {
+			case TBlock(el): el;
+			default: [f.expr];
+			};
+			for( e in el )
+				switch( e.e ) {
+				case TBinop(OpAssign, { e : TVar(v) }, init) if( v.isFinalConst() ):
+					switch( evalExpr(init).e ) {
+					case c = TConst(_): constants.set(v.id, c);
+					default: Error.t("Constant value expected for final " + v.name, e.p);
+					}
+				default:
+				}
+		}
+	}
+
 	public function eval( s : ShaderData ) : ShaderData {
+		evalFinalConsts(s);
 		var funs = [];
 		for( f in s.funs ) {
 			var f2 : TFunction = {
@@ -220,7 +248,7 @@ class Eval {
 			for( i in 1...args.length )
 				targs.push(args[i]);
 			targs.push({ e : TConst(CInt(i >> 3)), t : TInt, p : pos });
-			var tget = {
+			var tget : TExpr = {
 				e : TCall({ e : TGlobal(g), t : TVoid, p : pos }, targs),
 				t : TVoid,
 				p : pos,
@@ -240,7 +268,7 @@ class Eval {
 					default: throw "Invalid channel value "+channelMode+" for "+count+" channels";
 				});
 			case Unknown:
-				var zero = { e : TConst(CFloat(0.)), t : TFloat, p : pos };
+				var zero : TExpr = { e : TConst(CFloat(0.)), t : TFloat, p : pos };
 				if( count == 1 )
 					return zero.e;
 				return TCall({ e : TGlobal([Vec2, Vec3, Vec4][count - 2]), t : TVoid, p : pos }, [zero]);
@@ -277,7 +305,10 @@ class Eval {
 				TVar(v2);
 			}
 		case TVarDecl(v, init):
-			TVarDecl(mapVar(v, true), init == null ? null : evalExpr(init));
+			var v2 = mapVar(v, true);
+			init = init == null ? null : evalExpr(init);
+			if( init != null ) checkArraySize(v2.type, init);
+			TVarDecl(v2, init);
 		case TArray(e1, e2):
 			var e1 = evalExpr(e1);
 			var e2 = evalExpr(e2);
@@ -305,16 +336,30 @@ class Eval {
 			case TVar(v) if( funMap.exists(v) ):
 				// inline the function call
 				var f = funMap.get(v);
-				var outExprs = [], undo = [];
+				var outExprs : Array<TExpr> = [], undo = [];
 				for( i in 0...f.args.length ) {
 					var v = f.args[i];
 					var e = args[i];
-					switch( e.e ) {
+					var replace : TExprDef = switch( e.e ) {
 					case TConst(_), TVar({ kind : (Input|Param|Global) }):
+						e.e;
+					case TArray(arr = { e : TVar({ kind : (Input|Param|Global) }) }, index) if( v.type.isTexture() ):
+						switch( index.e ) {
+						case TConst(_), TVar({ kind : (Input|Param|Global) }):
+							e.e;
+						default:
+							var vidx : TVar = { id : Tools.allocVarId(), name : v.name + "Index", type : index.t, kind : Local };
+							outExprs.push({ e : TVarDecl(vidx, index), t : TVoid, p : index.p });
+							TArray(arr, { e : TVar(vidx), t : vidx.type, p : index.p });
+						}
+					default:
+						null;
+					}
+					if( replace != null ) {
 						var old = constants.get(v.id);
 						undo.push(function() old == null ? constants.remove(v.id) : constants.set(v.id, old));
-						constants.set(v.id, e.e);
-					default:
+						constants.set(v.id, replace);
+					} else {
 						var old = varMap.get(v);
 						if( old == null )
 							undo.push(function() varMap.remove(v));
@@ -349,7 +394,7 @@ class Eval {
 				var isVal = isVal && i == last;
 				var e = evalExpr(el[i], isVal);
 				switch( e.e ) {
-				case TConst(_), TVar(_) if( !isVal ):
+				case TConst(_), TVar(_), TBlock([]) if( !isVal ):
 				default:
 					out.push(e);
 				}
@@ -367,6 +412,8 @@ class Eval {
 				out[0].e
 			else
 				TBlock(out);
+		case TBinop(OpAssign, { e : TVar(v) }, _) if( v.isFinalConst() && constants.exists(v.id) ):
+			TBlock([]);
 		case TBinop(op, e1, e2):
 			var e1 = evalExpr(e1);
 			var e2 = evalExpr(e2);
@@ -446,7 +493,10 @@ class Eval {
 			case OpGte: compare(function(x) return x >= 0);
 			case OpLt: compare(function(x) return x < 0);
 			case OpLte: compare(function(x) return x <= 0);
-			case OpInterval, OpAssign, OpAssignOp(_): TBinop(op, e1, e2);
+			case OpAssign:
+				checkArraySize(e1.t, e2);
+				TBinop(op, e1, e2);
+			case OpInterval, OpAssignOp(_): TBinop(op, e1, e2);
 			default: throw "assert";
 			}
 		case TUnop(op, e):
@@ -457,6 +507,7 @@ class Eval {
 				case [OpNot, CBool(b)]: TConst(CBool(!b));
 				case [OpNeg, CInt(i)]: TConst(CInt( -i));
 				case [OpNeg, CFloat(f)]: TConst(CFloat( -f));
+				case [OpNegBits, CInt(i)]: TConst(CInt( ~i));
 				default:
 					TUnop(op, e);
 				}

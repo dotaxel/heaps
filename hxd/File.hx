@@ -11,6 +11,12 @@ typedef BrowseOptions = {
 	?fileTypes : Array<{ name : String, extensions : Array<String> }>,
 	/** this will be called when saving a file with the target path, if supported **/
 	?saveFileName : String -> Void,
+	/** this will be called when saving a file, and allow you to write it again without displaying the browser, if supported **/
+	?writeFile : (haxe.io.Bytes -> Void) -> Void,
+#if (hl_ver >= version("2.0.0"))
+	/** if we should prompt the user for a folder instead of a file**/
+	?isFolder : Bool,
+#end
 };
 
 typedef BrowseSelect = {
@@ -31,6 +37,9 @@ class File {
 				fileName : options.defaultPath,
 				filters : options.fileTypes == null ? null : [for( e in options.fileTypes ) { name : e.name, exts : e.extensions }],
 				title : options.title,
+#if (hl_ver >= version("2.0.0"))
+				isFolder : options.isFolder,
+#end
 			});
 			hxd.System.allowTimeout = old;
 			if( path == null ) return;
@@ -43,6 +52,8 @@ class File {
 				fileName : path,
 				load : function(onReady) {
 					var data = sys.io.File.getBytes(path);
+					if( options.writeFile != null )
+						options.writeFile(function(bytes) sys.io.File.saveBytes(path,bytes));
 					haxe.Timer.delay(function() onReady(data),0);
 				},
 			};
@@ -121,7 +132,52 @@ class File {
 			}
 			if( options.saveFileName != null )
 				options.saveFileName(path);
+			if( options.writeFile != null )
+				options.writeFile(function(bytes) sys.io.File.saveBytes(path,bytes));
 			sys.io.File.saveBytes(path, dataContent);
+		#elseif js
+			var blob = new js.html.Blob([dataContent.getData()],{ type: "application/octet-stream" });
+			try {
+				var opts : Dynamic = {
+					id : "picogpu",
+					startIn : "documents",
+					suggestedName : options.defaultPath,
+				};
+				if( options.fileTypes != null ) {
+					opts.excludeAcceptAllOption = true;
+					opts.types = [for( e in options.fileTypes ) { description : e.name, accept : { "application/custom.binary.file" : [for( e in e.extensions ) "."+e] }}];
+				}
+				var p : js.lib.Promise<Dynamic> = (js.Browser.window : Dynamic).showSaveFilePicker(opts);
+				p.then(function(handle:Dynamic) {
+					if( options.saveFileName != null )
+						options.saveFileName(handle.name);
+					if( options.writeFile != null ) {
+						options.writeFile(function(bytes) {
+							var blob = new js.html.Blob([bytes.getData()],{ type: "application/octet-stream" });
+							handle.createWritable().then(function(writable) {
+								return writable.write(blob).then(() -> writable.close());
+							});
+						});
+					}
+    				return handle.createWritable();
+  				})
+				.then(function(writable) {
+    				return writable.write(blob).then(() -> writable.close());
+				})
+				.catchError(function(err) {
+					// aborted
+				});
+			} catch( e : Dynamic ) {
+				var blob = new js.html.Blob([dataContent.getData()],{ type: "application/octet-stream" });
+				var url = js.html.URL.createObjectURL(blob);
+				var a = js.Browser.document.createAnchorElement();
+				a.href = url;
+				a.download = options.defaultPath;
+				js.Browser.document.body.appendChild(a);
+				a.click();
+				js.Browser.document.body.removeChild(a);
+				js.html.URL.revokeObjectURL(url);
+			}
 		#else
 			throw "Not supported";
 		#end
@@ -139,6 +195,21 @@ class File {
 	public static function delete( path : String ) {
 		#if (sys || nodejs)
 		try sys.FileSystem.deleteFile(path) catch( e : Dynamic ) { };
+		#else
+		throw "Not supported";
+		#end
+	}
+
+	public static function rename( path : String, newPath : String ) {
+		#if nodejs
+		sys.FileSystem.rename(path, newPath);
+		#elseif sys
+		try sys.FileSystem.rename(path, newPath) catch( e : Dynamic ) {
+			if( !sys.FileSystem.exists(path) || !sys.FileSystem.exists(newPath) || sys.FileSystem.isDirectory(newPath) )
+				throw e;
+			sys.FileSystem.deleteFile(newPath);
+			sys.FileSystem.rename(path, newPath);
+		}
 		#else
 		throw "Not supported";
 		#end

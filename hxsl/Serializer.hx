@@ -106,13 +106,13 @@ class Serializer {
 			out.addByte((dim.getIndex() << 1) | (arr ? 1 : 0));
 		case TRWTexture(dim, arr, chans):
 			out.addByte((dim.getIndex() << 3) | (arr ? 1 : 0) | ((chans - 1) << 1));
-		case TVoid, TInt, TBool, TFloat, TString, TMat2, TMat3, TMat4, TMat3x4:
+		case TVoid, TInt, TBool, TFloat, TString, TMat2, TMat3, TMat4, TMat3x4, TTextureHandle, TBufferHandle:
 		case __TUnused:
 			throw "assert";
 		}
 	}
 
-	static var TVECS = new Map();
+	static var TVECS = new Map<Int,Type>();
 	static var TDIMS = hxsl.Ast.TexDimension.createAll();
 
 	function readType() : Type {
@@ -173,6 +173,10 @@ class Serializer {
 			TBuffer(t, v == null ? SConst(readVarInt()) : SVar(v), kind);
 		case 17:
 			TChannel(input.readByte());
+		case 18:
+			TTextureHandle;
+		case 19:
+			TBufferHandle;
 		default:
 			throw "assert";
 		}
@@ -209,7 +213,7 @@ class Serializer {
 			for( q in v.qualifiers ) {
 				out.addByte(q.getIndex());
 				switch (q) {
-				case Private, Nullable, PerObject, Shared, Ignore, Final, Flat:
+				case Private, Nullable, PerObject, Shared, Ignore, Final, Flat, NoVar:
 				case Const(max): out.addInt32(max == null ? 0 : max);
 				case Name(n): writeString(n);
 				case Precision(p): out.addByte(p.getIndex());
@@ -218,6 +222,9 @@ class Serializer {
 				case Doc(s): writeString(s);
 				case Borrow(s): writeString(s);
 				case Sampler(s): writeString(s);
+				case Enum(path, constructors):
+					writeString(path);
+					writeArr(constructors, writeString);
 				}
 			}
 		}
@@ -353,7 +360,7 @@ class Serializer {
 	};
 	static var UNOPS = Unop.createAll();
 	static var TGLOBALS = hxsl.Ast.TGlobal.createAll();
-	static var TSWIZ = new Map();
+	static var TSWIZ = new Map<Int,Array<Component>>();
 	static var REGS = [X,Y,Z,W];
 
 	function readExpr() : TExpr {
@@ -455,6 +462,8 @@ class Serializer {
 				case 12: Sampler(readString());
 				case 13: Final;
 				case 14: Flat;
+				case 15: NoVar;
+				case 16: Enum(readString(), readArr(readString));
 				default: throw "assert";
 				}
 				v.qualifiers.push(q);

@@ -14,10 +14,15 @@ class ShaderCache {
 	var sourceFile : String;
 	public var keepSource : Bool;
 	var mode : ShaderCacheMode;
+	var dirty = false;
+	var canSave = true;
+	public var allowSave = true;
+	var newKeys : Array<String>;
+	var rewriteLocal : Bool;
 
-	inline static var VERSION_KEY_WORD = "VERSION";
-	inline static var VERSION = 1;
-	inline static var MODE_KEY_WORD = "MODE";
+	public static var VERSION_KEY_WORD = "VERSION";
+	public static var VERSION = 1;
+	public static var MODE_KEY_WORD = "MODE";
 
 	public function new( file : String, ?outputFile : String, mode = Base64) {
 		this.file = file;
@@ -26,36 +31,48 @@ class ShaderCache {
 		sourceFile = file + ".source";
 	}
 
+	@:deprecated("use allowSave = false")
 	public function disableSave() {
-		outputFile = null;
+		allowSave = false;
 	}
 
 	public function initEmpty() {
 		data = [];
 		sources = [];
+		newKeys = [];
+		rewriteLocal = true;
 	}
 
-	function load() {
-		data = new Map();
+	public function load() {
+		initEmpty();
 		try loadFile(file) catch( e : Dynamic ) {};
-		if( outputFile != file ) try loadFile(outputFile) catch( e : Dynamic ) {};
+		if( outputFile != file ) {
+			var ok = try loadFile(outputFile) catch( e : Dynamic ) false;
+			rewriteLocal = !ok;
+		}
 		if( keepSource ) try loadSources() catch( e : Dynamic ) {};
 	}
 
-	function loadFile( file : String ) {
-		#if !sys
+	function loadFile( file : String ) : Bool {
+		#if !(sys || nodejs)
 		throw "Cannot load shader cache with this platform";
 		#else
 		if( !sys.FileSystem.exists(file) )
-			return;
+			return false;
 		var cache = new haxe.io.BytesInput(sys.io.File.getBytes(file));
 
+		var curPos = 0;
 		var hasVersion = cache.readString(VERSION_KEY_WORD.length) == VERSION_KEY_WORD;
-		var curPos = cache.position;
 		if ( !hasVersion )
-			cache.position = curPos = 0;
-		else
-			cache.readInt32();
+			cache.position = 0;
+		else {
+			var version = cache.readInt32();
+			if(version != VERSION) {
+				trace('Shader cache version $version, expected $VERSION, skipping');
+				return false;
+			}
+			curPos = cache.position;
+		}
 
 		var hasMode = cache.readString(MODE_KEY_WORD.length) == MODE_KEY_WORD;
 		var mode = Base64;
@@ -64,45 +81,47 @@ class ShaderCache {
 		else
 			cache.position = curPos;
 
-		switch( mode ) {
+		var ok = switch( mode ) {
 		case Base64: loadCache(cache);
 		case Binary: loadBinaryCache(cache);
 		}
+		return ok && mode == this.mode;
 		#end
 	}
 
-	#if sys
+	#if (sys || nodejs)
 	function loadCache(cache : haxe.io.BytesInput) {
 		while( cache.position < cache.length ) {
 			var len = cache.readInt32();
-			if( len < 0 || len > 4<<20 ) break;
+			if( len < 0 || len > 4<<20 ) return false;
 			var key = cache.readString(len);
-			if( key == "" ) break;
+			if( key == "" ) return false;
 			var len = cache.readInt32();
-			if( len < 0 || len > 4<<20 ) break;
+			if( len < 0 || len > 4<<20 ) return false;
 			var str = cache.readString(len);
 			data.set(key,haxe.crypto.Base64.decode(str));
 			cache.readByte(); // newline
 		}
+		return true;
 	}
 
 	function loadBinaryCache(cache : haxe.io.BytesInput) {
 		while( cache.position < cache.length ) {
 			var len = cache.readInt32();
-			if( len < 0 || len > 4<<20 ) break;
+			if( len < 0 || len > 4<<20 ) return false;
 			var key = cache.readString(len);
-			if( key == "" ) break;
+			if( key == "" ) return false;
 			var len = cache.readInt32();
-			if( len < 0 || len > 4<<20 ) break;
-			var buf = haxe.io.Bytes.alloc(len);
-			cache.readBytes(buf, 0, len);
+			if( len < 0 || len > 4<<20 ) return false;
+			var buf = cache.read(len);
 			data.set(key, buf);
 		}
+		return true;
 	}
 	#end
 
 	function loadSources() {
-		#if !sys
+		#if !(sys || nodejs)
 		throw "Cannot load shader cache with this platform";
 		#else
 		sources = new Map();
@@ -124,47 +143,118 @@ class ShaderCache {
 		#end
 	}
 
+	#if heaps_mt_hxsl_cache
+	var mutex = new sys.thread.Mutex();
+	#end
+	inline function lock() {
+		#if heaps_mt_hxsl_cache
+		mutex.acquire();
+		#end
+	}
+	inline function unlock() {
+		#if heaps_mt_hxsl_cache
+		mutex.release();
+		#end
+	}
+
 	public function resolveShaderBinary( source : String, ?configurationKey = "" ) {
-		if( data == null ) load();
 		var encodedSource = haxe.crypto.Md5.encode(source);
 		var key = configurationKey + encodedSource;
-		var bytes = data.get(key);
-		//if ( bytes == null )
-		//	trace("Can't found key : " + key);
-		return data.get(configurationKey + encodedSource);
-	}
-
-	public function saveCompiledShader( source : String, bytes : haxe.io.Bytes, ?configurationKey = "", ?saveToFile = true ) {
-		if( outputFile == null )
-			return;
+		lock();
 		if( data == null ) load();
-		var key = configurationKey + haxe.crypto.Md5.encode(source);
-		if( data.get(key) == bytes && (!keepSource || sources.get(key) == source) )
-			return;
-		//trace("Saving key : " + key);
-		data.set(key, bytes);
-		if( saveToFile )
-			save();
-		if( keepSource ) {
-			sources.set(key, source);
-			saveSources();
-		}
+		var bytes = data.get(key);
+		unlock();
+		return bytes;
 	}
 
-	function save() {
+	var saveTimer : haxe.Timer;
+	public function saveCompiledShader( source : String, bytes : haxe.io.Bytes, ?configurationKey = "", ?saveToFile = true ) {
+		var key = configurationKey + haxe.crypto.Md5.encode(source);
+		lock();
+		if( data == null ) load();
+		if( data.get(key) == bytes && (!keepSource || sources.get(key) == source) ) {
+			unlock();
+			return;
+		}
+		dirty = true;
+		data.set(key, bytes);
+		if( outputFile != file )
+			newKeys.push(key);
+		if( keepSource )
+			sources.set(key, source);
+		unlock();
+
+		if( !allowSave )
+			return;
+
+		#if heaps_mt_hxsl_cache
+		// Do save on main thread only
+		if( sys.thread.Thread.current() != sys.thread.Thread.main() ) {
+			haxe.EventLoop.main.run(() -> scheduleSave(saveToFile));
+			return;
+		}
+		#end
+		scheduleSave(saveToFile);
+	}
+
+	function scheduleSave( saveToFile : Bool ) {
+		if(saveTimer != null)
+			saveTimer.stop();
+		saveTimer = haxe.Timer.delay(function() {
+			if( saveToFile )
+				save();
+			if( keepSource )
+				saveSources();
+			saveTimer = null;
+		}, 100);
+	}
+
+	public function save() {
+		lock();
+		if( !dirty || !canSave ) {
+			unlock();
+			return;
+		}
+		dirty = false;
 		var out = new haxe.io.BytesOutput();
-		var keys = Lambda.array({ iterator : data.keys });
-		keys.sort(Reflect.compare);
-		out.writeString(VERSION_KEY_WORD);
-		out.writeInt32(VERSION);
-		out.writeString(MODE_KEY_WORD);
-		out.writeInt32(mode);
+		var append = outputFile != file && !rewriteLocal;
+		var keys = newKeys;
+		newKeys = [];
+		rewriteLocal = false;
+		if( !append ) {
+			keys = Lambda.array({ iterator : data.keys });
+			keys.sort(Reflect.compare);
+			out.writeString(VERSION_KEY_WORD);
+			out.writeInt32(VERSION);
+			out.writeString(MODE_KEY_WORD);
+			out.writeInt32(mode);
+		}
 		switch ( mode ) {
 		case Base64: writeCache(keys, out);
 		case Binary: writeBinaryCache(keys, out);
 		}
-		#if sys
-		try sys.io.File.saveBytes(outputFile, out.getBytes()) catch( e : Dynamic ) { trace("Something went wrong"); };
+		unlock();
+		if( append && keys.length == 0 )
+			return;
+		#if (sys || nodejs)
+		try {
+			if( append ) {
+				var f = sys.io.File.append(outputFile);
+				try f.write(out.getBytes()) catch( e : Dynamic ) {
+					f.close();
+					throw e;
+				}
+				f.close();
+			} else
+				sys.io.File.saveBytes(outputFile, out.getBytes());
+		} catch( e : Dynamic ) {
+			trace("Error: " + e);
+			if( append ) {
+				dirty = true;
+				rewriteLocal = true;
+			} else
+				canSave = false;
+		};
 		#end
 	}
 
@@ -192,6 +282,7 @@ class ShaderCache {
 
 	function saveSources() {
 		var out = new haxe.io.BytesOutput();
+		lock();
 		var keys = Lambda.array({ iterator : sources.keys });
 		keys.sort(Reflect.compare);
 		for( key in keys ) {
@@ -203,7 +294,8 @@ class ShaderCache {
 			out.writeByte('\n'.code);
 			out.writeByte('\n'.code);
 		}
-		#if sys
+		unlock();
+		#if (sys || nodejs)
 		try sys.io.File.saveBytes(sourceFile, out.getBytes()) catch( e : Dynamic ) {};
 		#end
 	}

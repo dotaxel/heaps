@@ -27,10 +27,10 @@ class Renderer extends hxd.impl.AnyProps {
 	var frontToBack : h3d.pass.PassList -> Void;
 	var backToFront : h3d.pass.PassList -> Void;
 	var debugging = false;
+	var processing = false;
 
-	#if editor
+	#if (editor || editor_hl)
 	public var showEditorGuides = false;
-	public var showEditorOutlines = true;
 	#end
 
 	public var effects : Array<h3d.impl.RendererFX> = [];
@@ -135,8 +135,8 @@ class Renderer extends hxd.impl.AnyProps {
 		ctx.engine.clear(color, depth, stencil);
 	}
 
-	inline function allocTarget( name : String, depth = true, size = 1., ?format, ?flags : Array<h3d.mat.Data.TextureFlags> ) {
-		return ctx.textures.allocTarget(name, Math.round(ctx.engine.width * size), Math.round(ctx.engine.height * size), depth, format, flags);
+	inline function allocTarget( name : String, depth = true, size = 1., ?format, ?flags : Array<h3d.mat.Data.TextureFlags>, layers = 1 ) {
+		return ctx.textures.allocTarget(name, Math.round(ctx.renderResolutionWidth * size), Math.round(ctx.renderResolutionHeight * size), depth, format, flags, layers);
 	}
 
 	function copy( from, to, ?blend ) {
@@ -201,7 +201,15 @@ class Renderer extends hxd.impl.AnyProps {
 				e.start(this);
 	}
 
+	function cleanup() {
+		passObjects.clear();
+		ctx.extraShaders = null;
+	}
+
 	public function process( passes : Array<PassObjects> ) {
+		if( processing )
+			cleanup();
+		processing = true;
 		hasSetTarget = false;
 		for( p in allPasses )
 			p.setContext(ctx);
@@ -215,6 +223,7 @@ class Renderer extends hxd.impl.AnyProps {
 		resetTarget();
 		for( p in passes )
 			passObjects.set(p.name, null);
+		processing = false;
 	}
 
 	public function computeDispatch( shader, x = 1, y = 1, z = 1 ) {
